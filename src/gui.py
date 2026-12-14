@@ -1,0 +1,2382 @@
+import os, tkinter as tk, logging, threading, json, urllib.parse, base64, shutil, re, tempfile, socket, subprocess, time, math
+from tkinter import messagebox
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from usb_scan import find_usb_path, get_media_files_from_folder, IMAGE_EXTENSIONS, VIDEO_EXTENSIONS, CATEGORIES
+from mpv_backend import MPVBackend
+from config import BASE_DIR, LOG_FILE, JSON_FILE, MPV_SOCKET  # 1 nguồn duy nhất, dùng chung với marquee.lua
+
+APP_VERSION = "2.0"
+HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+MULTIPART_FILENAME_RE = re.compile(r'filename="([^"]*)"')
+MULTIPART_NAME_RE = re.compile(r'name="([^"]*)"')
+
+def is_supported_media_filename(filename):
+    return bool(filename) and filename.lower().endswith(VIDEO_EXTENSIONS + IMAGE_EXTENSIONS)
+
+# Tên service systemd chạy app này — dùng cho nút "Khởi động lại trình phát".
+# Đổi lại đây nếu tên service thực tế trên máy khác.
+PLAYER_SERVICE_NAME = "videoplayer-gui.service"
+
+# Tên profile và thông tin mạng dùng cho trạm phát Wi-Fi dự phòng.
+# Card Wi-Fi được phát hiện tự động; wlan0 chỉ dùng làm giá trị dự phòng.
+WIFI_AP_PROFILE_NAME = "HaiTuEvent-Setup"
+WIFI_AP_SSID = "HaiTuEvent"
+WIFI_AP_PASSWORD = "12345678"
+WIFI_INTERFACE = "wlan0"
+
+# 3 chế độ hiển thị video (nút "SIZE" trên màn hình cảm ứng): (keepaspect, panscan, nhãn nút, màu nút)
+SCALE_MODES = [
+    ("yes", 0.0, "SIZE: GỐC", "#8b5cf6"),
+    ("no", 0.0, "SIZE: TRÀN", "#d946ef"),
+    ("yes", 1.0, "SIZE: ZOOM", "#0ea5e9"),
+]
+
+def clamp(value, lo, hi):
+    return max(lo, min(hi, value))
+
+def find_wifi_interface():
+    """Tim card Wi-Fi dang duoc NetworkManager quan ly."""
+    try:
+        r = subprocess.run(
+            ["nmcli", "-t", "-f", "DEVICE,TYPE,STATE", "device", "status"],
+            capture_output=True, text=True, timeout=3
+        )
+        if r.returncode == 0:
+            for line in r.stdout.splitlines():
+                fields = line.split(":")
+                if len(fields) >= 2 and fields[1] == "wifi":
+                    return fields[0]
+    except Exception:
+        pass
+    return WIFI_INTERFACE
+
+def safe_int(raw, default, lo=None, hi=None):
+    try:
+        v = int(raw)
+    except (TypeError, ValueError):
+        v = default
+    if lo is not None or hi is not None:
+        v = clamp(v, lo if lo is not None else v, hi if hi is not None else v)
+    return v
+
+def normalize_mapping_geometry(raw_w, raw_h, raw_x, raw_y):
+    """Keep Scale & Pad geometry inside the 1920x1080 output canvas."""
+    w = safe_int(raw_w, 1920, lo=1, hi=1920)
+    h = safe_int(raw_h, 1080, lo=1, hi=1080)
+    x = safe_int(raw_x, 0, lo=0, hi=1920 - w)
+    y = safe_int(raw_y, 0, lo=0, hi=1080 - h)
+    return w, h, x, y
+
+def get_wifi_mode():
+    """Trả về 'ap' nếu card Wi-Fi đang phát trạm dự phòng,
+    'client' nếu đang kết nối như bình thường vào 1 mạng khác,
+    hoặc None nếu không xác định được."""
+    try:
+        iface = find_wifi_interface()
+        r = subprocess.run(
+            ["nmcli", "-t", "-f", "GENERAL.CONNECTION", "device", "show", iface],
+            capture_output=True, text=True, timeout=2
+        )
+        if r.returncode != 0:
+            return None
+        conn_name = r.stdout.strip().split(":", 1)[-1].strip()
+        if not conn_name or conn_name == "--":
+            return None
+        return "ap" if conn_name == WIFI_AP_PROFILE_NAME else "client"
+    except Exception:
+        return None
+
+def activate_wifi_ap():
+    """Bat trạm phát. Tu dong tao profile NetworkManager neu chua ton tai."""
+    try:
+        if shutil.which("nmcli") is None:
+            return False, "Khong tim thay lenh nmcli — may co the khong dung NetworkManager."
+
+        iface = find_wifi_interface()
+        subprocess.run(["nmcli", "radio", "wifi", "on"], capture_output=True, text=True, timeout=5)
+
+        profile = subprocess.run(
+            ["nmcli", "-t", "-f", "NAME", "connection", "show"],
+            capture_output=True, text=True, timeout=5
+        )
+        profile_names = set(profile.stdout.splitlines())
+
+        if WIFI_AP_PROFILE_NAME in profile_names:
+            r = subprocess.run(
+                ["nmcli", "connection", "up", WIFI_AP_PROFILE_NAME, "ifname", iface],
+                capture_output=True, text=True, timeout=15
+            )
+        else:
+            r = subprocess.run(
+                [
+                    "nmcli", "device", "wifi", "hotspot",
+                    "ifname", iface,
+                    "con-name", WIFI_AP_PROFILE_NAME,
+                    "ssid", WIFI_AP_SSID,
+                    "password", WIFI_AP_PASSWORD,
+                    "band", "bg",
+                ],
+                capture_output=True, text=True, timeout=15
+            )
+        return r.returncode == 0, (r.stdout + r.stderr).strip()
+    except FileNotFoundError:
+        return False, "Khong tim thay lenh nmcli — may co the khong dung NetworkManager."
+    except Exception as e:
+        return False, str(e)
+
+def get_local_ip():
+    """Ưu tiên lấy IP qua thủ thuật UDP-connect (chuẩn nhất khi máy có đường ra Internet
+    thật, tự chọn đúng interface đang được dùng để ra ngoài).
+    FIX: khi đang ở chế độ AP (trạm phát Wi-Fi dự phòng, ví dụ 10.42.0.1 của NetworkManager
+    'shared' mode) thì KHÔNG có đường ra Internet -> thủ thuật trên luôn thất bại -> trước đây
+    trả về "N/A", đúng lúc người dùng cần biết IP nhất (để gõ vào trình duyệt kết nối vào AP)
+    thì lại không hiện gì. Giờ nếu cách đó lỗi, lấy thẳng IP đang gán cho wlan0/eth0 qua nmcli
+    — cách này không cần Internet, luôn ra đúng IP dù đang ở chế độ AP hay client."""
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.settimeout(0.5)
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        if ip and ip != "0.0.0.0":
+            return ip
+    except Exception:
+        pass
+    wifi_iface = find_wifi_interface()
+    for iface in (wifi_iface, "eth0"):
+        try:
+            r = subprocess.run(["nmcli", "-g", "IP4.ADDRESS", "device", "show", iface],
+                                capture_output=True, text=True, timeout=2)
+            addr = r.stdout.strip().split("\n")[0].split("/")[0].strip()
+            if addr:
+                return addr
+        except Exception:
+            continue
+    return "N/A"
+
+def send_mpv_cmd(cmd_list, timeout=1.0):
+    """Gửi 1 lệnh trực tiếp tới socket IPC của mpv, độc lập với luồng touchscreen
+    (MPVBackend) — socket IPC của mpv hỗ trợ nhiều client kết nối đồng thời, nên trang
+    web có thể tự mở kết nối riêng để chỉnh âm lượng mà không cần đi qua HMIApp."""
+    if not os.path.exists(MPV_SOCKET):
+        return None
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(timeout)
+        s.connect(MPV_SOCKET)
+        msg = json.dumps({"command": cmd_list}) + "\n"
+        s.sendall(msg.encode("utf-8"))
+        res = s.recv(4096)
+        s.close()
+        if res:
+            for line in res.decode("utf-8", errors="ignore").splitlines():
+                if "data" in line:
+                    try: return json.loads(line).get("data")
+                    except json.JSONDecodeError: continue
+    except OSError:
+        pass
+    return None
+
+def get_volume():
+    v = send_mpv_cmd(["get_property", "volume"])
+    try:
+        return int(round(float(v)))
+    except (TypeError, ValueError):
+        return None
+
+def set_volume(v):
+    v = int(clamp(v, 0, 100))
+    send_mpv_cmd(["set_property", "volume", v])
+    return v
+
+def build_ass_string(font, color, size, border, text_raw):
+    """Dựng chuỗi ASS override cho 1 dòng chữ VJ từ font/màu/cỡ/viền/nội dung — tách thành
+    hàm dùng chung để do_POST (lưu từ form) và handle_reset_text_settings (nút Reset) luôn
+    ra cùng 1 kết quả, không lặp code 2 chỗ dễ lệch nhau khi sửa sau này."""
+    bgr = f"&H{color[5:7]}{color[3:5]}{color[1:3]}&"
+    borderTag = "\\bord5\\3c&H000000&"
+    if border == "glow": borderTag = f"\\bord6\\blur10\\3c{bgr}"
+    elif border == "pulse_outline": borderTag = "\\bord4\\3c&H000000&"
+    elif border == "double_edge": borderTag = f"\\bord4\\3c&H101820&\\shad2\\4c{bgr}"
+    elif border == "contrast_outline":
+        r, g, blue = int(color[1:3], 16), int(color[3:5], 16), int(color[5:7], 16)
+        luminance = (299 * r + 587 * g + 114 * blue) // 1000
+        borderTag = "\\bord5\\3c&H000000&" if luminance > 140 else "\\bord5\\3c&HFFFFFF&"
+    elif border == "shadow_3d": borderTag = "\\shad5\\4c&H000000&"
+    elif border == "outline_white": borderTag = "\\bord4\\3c&HFFFFFF&"
+    elif border == "chunky_glow": borderTag = f"\\bord7\\blur6\\3c&H000000&\\shad3\\4c{bgr}"
+    elif border == "metal_chrome": borderTag = "\\bord3\\3c&H808080&\\shad4\\4c&H202020&\\blur1"
+    elif border == "none": borderTag = "\\bord0\\shad0"
+    safe_text = (text_raw.replace("\\", "\\\\").replace("{", "｛").replace("}", "｝")
+                 .replace("\r\n", "\\N").replace("\n", "\\N").replace(" ", "\\h"))
+    return f"{{\\fn{font}\\c{bgr}{borderTag}\\fs{size}}}{safe_text}{{\\r}}"
+
+# Bộ giá trị mặc định của TOÀN BỘ phần "chữ VJ" (không đụng tới mode/w/h/x/y/scale_mode —
+# những field đó thuộc phần Mapping video, nút Reset không nên xoá luôn cấu hình mapping
+# đã căn chỉnh công phu cho từng màn LED). Dùng cho nút "↺ Reset cài đặt chữ".
+DEFAULT_TEXT_FIELDS = {
+    "effect": "static", "speed": 5, "text_raw": "Màn Hình Led Hải Tú",
+    "font": "Arial Black", "color": "#00ffff", "size": 80, "border": "thick_black",
+    "text_color_mode": "fixed", "color_cycle_seconds": 24,
+    "pos_mode": "anchor", "pos_v": "bottom", "pos_h": "center", "pos_margin": 80,
+    "text_pos_x": 960, "text_pos_y": 1000,
+    "fade": "on", "fade_duration": 0.3,
+    "text_x1": 0, "text_y1": 0, "text_x2": 1920, "text_y2": 1080,
+    "text_scale_x": 100, "text_scale_y": 100,
+}
+
+def get_network_info():
+    """Lấy IP LAN thật (không phải 127.0.0.1), hostname, và SSID Wi-Fi nếu có."""
+    info = {"hostname": "N/A", "ip": "N/A", "ssid": None}
+    try:
+        info["hostname"] = socket.gethostname()
+    except Exception:
+        pass
+    info["ip"] = get_local_ip()
+    try:
+        r = subprocess.run(["iwgetid", "-r"], capture_output=True, text=True, timeout=1)
+        ssid = r.stdout.strip()
+        if ssid:
+            info["ssid"] = ssid
+    except Exception:
+        pass
+    return info
+
+def _read_cpu_times():
+    try:
+        with open("/proc/stat", "r", encoding="ascii") as f:
+            fields = f.readline().split()
+        if not fields or fields[0] != "cpu":
+            return None
+        values = [int(value) for value in fields[1:9]]
+        if len(values) < 4:
+            return None
+        return sum(values), values[3] + (values[4] if len(values) > 4 else 0)
+    except (OSError, ValueError):
+        return None
+
+def _cpu_percent_from_samples(before, after):
+    total_delta = after[0] - before[0]
+    idle_delta = after[1] - before[1]
+    if total_delta <= 0:
+        return None
+    return round(clamp((total_delta - idle_delta) * 100 / total_delta, 0, 100), 1)
+
+def get_system_cpu_percent():
+    before = _read_cpu_times()
+    if before is None:
+        return None
+    time.sleep(0.2)
+    after = _read_cpu_times()
+    if after is None:
+        return None
+    return _cpu_percent_from_samples(before, after)
+
+def get_mpv_fps():
+    if not hasattr(socket, "AF_UNIX"):
+        return None
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(0.3)
+            client.connect(MPV_SOCKET)
+            request = json.dumps({
+                "command": ["get_property", "estimated-vf-fps"],
+                "request_id": 1,
+            }) + "\n"
+            client.sendall(request.encode("utf-8"))
+            response = b""
+            while b"\n" not in response:
+                chunk = client.recv(4096)
+                if not chunk:
+                    return None
+                response += chunk
+    except (OSError, socket.timeout):
+        return None
+
+    for line in response.splitlines():
+        try:
+            message = json.loads(line.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if message.get("request_id") == 1 and message.get("error") == "success":
+            try:
+                fps = float(message.get("data"))
+            except (TypeError, ValueError):
+                return None
+            return round(fps, 1) if math.isfinite(fps) and fps > 0 else None
+    return None
+
+def atomic_write_json(path, data):
+    """Ghi JSON an toàn: ghi ra file tạm rồi rename, tránh marquee.lua đọc
+    trúng file đang ghi dở (torn read) khi nó poll file mỗi giây."""
+    d = os.path.dirname(path) or "."
+    fd, tmp_path = tempfile.mkstemp(dir=d, prefix=".led_mapping_", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try: os.remove(tmp_path)
+        except OSError: pass
+        raise
+
+def load_config():
+    """Đọc toàn bộ cấu hình hiện tại từ led_mapping.json, trả về {} nếu chưa có/lỗi."""
+    try:
+        if os.path.exists(JSON_FILE):
+            with open(JSON_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+    except Exception:
+        pass
+    return {}
+
+def save_config_field(key, value):
+    """Cập nhật 1 field trong led_mapping.json mà KHÔNG làm mất các field khác (đọc-sửa-ghi
+    atomic) — dùng cho các cài đặt lưu từ màn hình cảm ứng (ví dụ nút SIZE) thay vì từ form
+    web đầy đủ. Đồng thời lưu bản dự phòng ra USB nếu đang có USB cắm, để không mất khi mất điện."""
+    cfg = load_config()
+    cfg[key] = value
+    atomic_write_json(JSON_FILE, cfg)
+    try:
+        usb_path = find_usb_path()
+        if usb_path:
+            atomic_write_json(os.path.join(usb_path, "haituevent_config.json"), cfg)
+    except Exception:
+        pass
+
+def probe_video(path):
+    """Lấy codec video, thời lượng (giây), dung lượng (byte) của 1 file video qua ffprobe.
+    An toàn tuyệt đối: bất kỳ lỗi gì (file hỏng, thiếu ffprobe, timeout...) đều trả về giá
+    trị mặc định thay vì làm crash cả danh sách file."""
+    info = {"codec": "?", "duration": 0.0, "size": 0}
+    try:
+        info["size"] = os.path.getsize(path)
+    except OSError:
+        pass
+    try:
+        r = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=codec_name:format=duration",
+             "-of", "json", path],
+            capture_output=True, text=True, timeout=5
+        )
+        data = json.loads(r.stdout)
+        streams = data.get("streams", [])
+        if streams:
+            info["codec"] = streams[0].get("codec_name") or "?"
+        fmt = data.get("format", {})
+        if fmt.get("duration"):
+            info["duration"] = float(fmt["duration"])
+    except Exception:
+        pass
+    return info
+
+def list_files_with_info():
+    """Liệt kê toàn bộ video/ảnh theo từng danh mục kèm thông tin — dùng cho
+    tab Quản Lý File trên web. CHỈ gọi khi người dùng thực sự mở tab đó (qua AJAX riêng),
+    KHÔNG gọi trong luồng render trang chính, vì probe từng file bằng ffprobe có thể mất
+    vài trăm ms/file — gọi trong do_GET chính sẽ làm chậm MỌI lần load trang, kể cả khi
+    chỉ lưu chữ VJ, không liên quan gì tới video."""
+    usb_path = find_usb_path()
+    result = {}
+    if not usb_path:
+        return result
+    for cat in CATEGORIES:
+        media_files = get_media_files_from_folder(usb_path, cat, include_images=True)
+        items = []
+        for v in media_files:
+            if v.lower().endswith(IMAGE_EXTENSIONS):
+                try:
+                    size = os.path.getsize(v)
+                except OSError:
+                    size = 0
+                info = {"codec": "Ảnh", "duration": 10.0, "size": size}
+            else:
+                info = probe_video(v)
+            items.append({
+                "name": os.path.basename(v),
+                "codec": info["codec"],
+                "duration": info["duration"],
+                "size": info["size"],
+            })
+        result[cat] = items
+    return result
+
+class ChunkedBodyReader:
+    """Bọc rfile để tự giải mã HTTP Transfer-Encoding: chunked, cho phép dùng chung logic
+    .read(n) như trường hợp có Content-Length cố định.
+    FIX BUG (nguyên nhân "ERR_CONNECTION_RESET" khi upload video): 1 số trình duyệt gửi
+    form-data file lớn bằng chunked encoding thay vì tính Content-Length trước. Python
+    http.server KHÔNG tự giải mã chunked cho request đến — nếu code chỉ đọc theo
+    Content-Length (lúc đó là 0 hoặc thiếu), server dừng đọc ngay trong khi trình duyệt
+    vẫn đang gửi dữ liệu dở dang -> trình duyệt phát hiện bất thường và tự RESET kết nối.
+    Đã kiểm thử độc lập với nhiều kích thước chunk khác nhau trước khi tích hợp."""
+    def __init__(self, rfile):
+        self.rfile = rfile
+        self._chunk_remaining = 0
+        self._done = False
+
+    def read(self, n):
+        if self._done or n <= 0:
+            return b""
+        out = b""
+        while len(out) < n:
+            if self._chunk_remaining == 0:
+                size_line = self.rfile.readline()
+                if not size_line:
+                    self._done = True
+                    break
+                size_line = size_line.split(b";")[0].strip()
+                if not size_line:
+                    continue
+                try:
+                    self._chunk_remaining = int(size_line, 16)
+                except ValueError:
+                    self._done = True
+                    break
+                if self._chunk_remaining == 0:
+                    self.rfile.readline()
+                    self._done = True
+                    break
+            to_read = min(n - len(out), self._chunk_remaining)
+            data = self.rfile.read(to_read)
+            if not data:
+                self._done = True
+                break
+            out += data
+            self._chunk_remaining -= len(data)
+            if self._chunk_remaining == 0:
+                self.rfile.read(2)  # bỏ \r\n cuối mỗi chunk
+        return out
+
+def stream_multipart_upload(rfile, content_length, boundary, dest_path_fn,
+                             field_name="video_file", capture_fields=None, max_bytes=500_000_000,
+                             chunk_size=256 * 1024):
+    """Đọc 1 request multipart/form-data theo dòng chảy (KHÔNG load hết vào RAM) — bắt buộc
+    cho upload video vì file có thể vài trăm MB, load hết vào RAM trên Pi dễ gây tràn bộ nhớ.
+    - Field text nhỏ có tên nằm trong `capture_fields` (vd "category") được đọc và giữ lại
+      trong bộ nhớ (rất nhỏ, không sao) — PHẢI được gửi TRƯỚC field file trong form HTML để
+      dest_path_fn biết đường dẫn đích khi tới lượt field file.
+    - Field file đích (tên = `field_name`) được ghi thẳng ra đĩa từng khối nhỏ.
+    Đã kiểm thử độc lập với nhiều kích thước chunk (kể cả đọc từng 1 byte), tên file có dấu
+    tiếng Việt, và giới hạn max_bytes. Trả về (filename, bytes_written, error, captured_fields,
+    total_read) — total_read là số byte ĐÃ đọc từ rfile, bắt buộc phải dùng để xả (drain) hết
+    phần dữ liệu còn sót lại (content_length - total_read) trước khi gửi response, nếu hàm này
+    dừng đọc sớm (ví dụ phát hiện lỗi ngay sau khi đọc headers, trước khi đọc hết file) — nếu
+    không, client (trình duyệt) vẫn còn đang gửi dở dữ liệu trong khi server đã đóng kết nối,
+    gây lỗi ERR_CONNECTION_RESET phía trình duyệt."""
+    boundary_bytes = b"--" + boundary.encode("utf-8")
+    buf = b""
+    total_read = 0
+    state = "seek_part"
+    filename = None
+    out_f = None
+    dest_path = None
+    bytes_written = 0
+    error = None
+    captured = {}
+    cur_name = None
+    cur_is_target = False
+    cur_capture = False
+    capture_buf = b""
+
+    try:
+        while total_read < content_length:
+            to_read = min(chunk_size, content_length - total_read)
+            chunk = rfile.read(to_read)
+            if not chunk:
+                break
+            total_read += len(chunk)
+            buf += chunk
+
+            progressed = True
+            while progressed:
+                progressed = False
+
+                if state == "seek_part":
+                    idx = buf.find(boundary_bytes)
+                    if idx == -1:
+                        if len(buf) > len(boundary_bytes):
+                            buf = buf[-len(boundary_bytes):]
+                        break
+                    buf = buf[idx + len(boundary_bytes):]
+                    state = "headers"
+                    progressed = True
+
+                elif state == "headers":
+                    hdr_end = buf.find(b"\r\n\r\n")
+                    if hdr_end == -1:
+                        break
+                    headers_blob = buf[:hdr_end].decode("utf-8", errors="replace")
+                    buf = buf[hdr_end + 4:]
+                    m_name = MULTIPART_NAME_RE.search(headers_blob)
+                    cur_name = m_name.group(1) if m_name else None
+                    m_file = MULTIPART_FILENAME_RE.search(headers_blob)
+                    part_filename = m_file.group(1) if m_file else None
+
+                    if cur_name == field_name and part_filename:
+                        filename = part_filename
+                        dest_path = dest_path_fn(filename, captured)
+                        if not dest_path:
+                            error = "khong xac dinh duoc noi luu file"
+                            state = "done"
+                        else:
+                            out_f = open(dest_path, "wb")
+                            cur_is_target = True
+                            cur_capture = False
+                            state = "body"
+                    elif capture_fields and cur_name in capture_fields:
+                        cur_is_target = False
+                        cur_capture = True
+                        capture_buf = b""
+                        state = "body"
+                    else:
+                        cur_is_target = False
+                        cur_capture = False
+                        state = "body"
+                    progressed = True
+
+                elif state == "body":
+                    idx = buf.find(boundary_bytes)
+                    if idx == -1:
+                        keep = len(boundary_bytes) + 4
+                        if len(buf) > keep:
+                            data = buf[:-keep]
+                            if cur_is_target and out_f:
+                                out_f.write(data)
+                                bytes_written += len(data)
+                                if bytes_written > max_bytes:
+                                    raise ValueError("File qua lon (vuot gioi han cho phep)")
+                            elif cur_capture:
+                                capture_buf += data
+                            buf = buf[-keep:]
+                        break
+                    else:
+                        data = buf[:idx]
+                        if data.endswith(b"\r\n"):
+                            data = data[:-2]
+                        if cur_is_target and out_f:
+                            out_f.write(data)
+                            bytes_written += len(data)
+                            if bytes_written > max_bytes:
+                                raise ValueError("File qua lon (vuot gioi han cho phep)")
+                        elif cur_capture:
+                            capture_buf += data
+                            captured[cur_name] = capture_buf.decode("utf-8", errors="replace")
+                        buf = buf[idx + len(boundary_bytes):]
+                        if cur_is_target:
+                            state = "done"
+                        else:
+                            state = "headers_or_end"
+                        progressed = True
+
+                elif state == "headers_or_end":
+                    if buf.startswith(b"--"):
+                        state = "done"
+                        progressed = True
+                    elif buf.startswith(b"\r\n"):
+                        buf = buf[2:]
+                        state = "headers"
+                        progressed = True
+                    elif len(buf) < 2:
+                        break
+                    else:
+                        state = "headers"
+                        progressed = True
+
+                elif state == "done":
+                    break
+            if state == "done":
+                break
+    except Exception as e:
+        error = str(e)
+    finally:
+        if out_f:
+            out_f.close()
+
+    if state != "done" and not error:
+        error = "khong tim thay file trong du lieu upload (thieu field hoac sai dinh dang)"
+        filename = None
+
+    return filename, bytes_written, error, captured, total_read
+
+def parse_multipart_file(content_type, body, field_name):
+    """Parser multipart/form-data tự viết tối giản, chỉ để lấy 1 file field.
+    Không dùng module cgi vì cgi.FieldStorage ĐÃ BỊ GỠ BỎ HOÀN TOÀN khỏi Python 3.13
+    (PEP 594) — thiết bị đang chạy 3.13 (thấy trong __pycache__/*cpython-313*) nên
+    cgi.FieldStorage sẽ ImportError ngay lập tức nếu dùng."""
+    if not content_type or "multipart/form-data" not in content_type:
+        return None, None
+    boundary = None
+    for part in content_type.split(";"):
+        part = part.strip()
+        if part.startswith("boundary="):
+            boundary = part[len("boundary="):].strip('"')
+    if not boundary:
+        return None, None
+    boundary_bytes = ("--" + boundary).encode("utf-8")
+    for chunk in body.split(boundary_bytes):
+        if not chunk or chunk in (b"--\r\n", b"--", b"\r\n"):
+            continue
+        if chunk.startswith(b"\r\n"):
+            chunk = chunk[2:]
+        header_end = chunk.find(b"\r\n\r\n")
+        if header_end == -1:
+            continue
+        headers_blob = chunk[:header_end].decode("utf-8", errors="replace")
+        content = chunk[header_end + 4:]
+        if content.endswith(b"\r\n"):
+            content = content[:-2]
+        if f'name="{field_name}"' in headers_blob:
+            m = MULTIPART_FILENAME_RE.search(headers_blob)
+            filename = m.group(1) if m else None
+            return filename, content
+    return None, None
+
+logging.basicConfig(filename=LOG_FILE, level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+AUTH_KEY = "Basic " + base64.b64encode(b"admin:123456").decode("utf-8")
+
+def get_available_fonts():
+    # Quét font từ thư mục hệ thống và thư mục Font trong USB.
+    # Ưu tiên các font đậm/nổi khối phù hợp hiển thị LED, kèm vài font Linux
+    # gần như chắc chắn có sẵn (DejaVu/Liberation/Noto) để không bị libass
+    # âm thầm fallback về font mặc định khi font Windows không tồn tại trên máy.
+    fonts = [
+        "Arial Black", "Arial", "Impact", "Tahoma", "Verdana", "Comic Sans MS",
+        "Bebas Neue", "Oswald", "Anton", "Montserrat", "Roboto", "Open Sans",
+        "DejaVu Sans Bold", "Liberation Sans Bold", "FreeSans Bold", "Noto Sans Bold",
+    ]
+    usb_path = find_usb_path()
+    if usb_path:
+        usb_fonts = os.path.join(usb_path, "Fonts")
+        if os.path.exists(usb_fonts):
+            for f in os.listdir(usb_fonts):
+                if f.lower().endswith((".ttf", ".otf")):
+                    name = os.path.splitext(f)[0]
+                    if name not in fonts: fonts.append(name)
+    return fonts
+
+def sync_usb_config():
+    usb_path = find_usb_path()
+    if usb_path:
+        usb_cfg = os.path.join(usb_path, "haituevent_config.json")
+        if os.path.exists(usb_cfg):
+            try:
+                tmp_path = JSON_FILE + ".tmp"
+                shutil.copy(usb_cfg, tmp_path)
+                os.replace(tmp_path, JSON_FILE)  # atomic, tránh marquee.lua đọc file dở
+            except Exception:
+                pass
+
+HTML_TEMPLATE = """<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VJ Text Studio - HaiTuEvent.com</title>
+<style>
+    body { font-family: 'Segoe UI', sans-serif; background: #0f172a; color: #f8fafc; margin: 0; padding: 0; padding-bottom: 90px; }
+    .header { background: #1e293b; padding: 15px; text-align: center; border-bottom: 2px solid #334155; }
+    h2 { color: #38bdf8; margin: 0; font-size: 20px; text-transform: uppercase; letter-spacing: 1px; }
+    .tabs { display: flex; background: #1e293b; border-bottom: 2px solid #334155; }
+    .tab { flex: 1; text-align: center; padding: 12px 5px; font-weight: bold; color: #94a3b8; cursor: pointer; font-size: 14px; transition: 0.2s; }
+    .tab.active { color: #38bdf8; border-bottom: 3px solid #38bdf8; background: #0f172a; }
+    .panel-container { padding: 15px; }
+    .panel { display: none; background: #1e293b; padding: 20px; border-radius: 12px; border: 1px solid #334155; }
+    .panel.active { display: block; }
+    label { font-size: 13px; font-weight: bold; color: #cbd5e1; display: block; margin-bottom: 5px; }
+    input, select { width: 100%; padding: 12px; margin-bottom: 15px; border-radius: 6px; border: 1px solid #475569; background: #0f172a; color: #fff; font-weight: bold; box-sizing: border-box; }
+    input[type="color"] { height: 44px; padding: 0; cursor: pointer; }
+    .row { display: flex; gap: 15px; flex-wrap: wrap; margin-bottom: 5px;}
+    .row > div { flex: 1; min-width: 140px;}
+    button.save { background: #0284c7; color: white; border: none; padding: 18px; border-radius: 8px; width: 90%; font-weight: bold; font-size: 16px; position: fixed; bottom: 15px; left: 5%; cursor: pointer; box-shadow: 0 4px 20px rgba(2, 132, 199, 0.6); z-index: 99;}
+    .segment { background: #0f172a; padding: 15px; border-radius: 8px; margin-bottom: 15px; border: 1px solid #334155; }
+    .file-manager-toolbar { display:flex; gap:10px; align-items:center; margin:14px 0; }
+    .file-search { flex:1; min-width:0; margin:0; padding:11px 13px; border-color:#334155; }
+    .file-refresh { border:0; border-radius:8px; padding:11px 14px; background:#2563eb; color:#fff; font-weight:bold; cursor:pointer; white-space:nowrap; }
+    .file-summary { margin:0 0 12px; color:#94a3b8; font-size:13px; }
+    .file-category-card { background:#0f172a; border:1px solid #334155; border-radius:12px; padding:14px; margin:0 0 12px; box-shadow:0 4px 14px rgba(0,0,0,.16); }
+    .file-category-head { display:flex; justify-content:space-between; align-items:center; gap:10px; padding-bottom:10px; border-bottom:1px solid #334155; }
+    .file-category-name { display:flex; align-items:center; gap:10px; min-width:0; }
+    .file-category-icon { width:38px; height:38px; display:grid; place-items:center; border-radius:10px; background:#1e293b; font-size:20px; }
+    .file-category-name h4 { margin:0; color:#e2e8f0; font-size:15px; }
+    .file-category-name small { color:#94a3b8; font-size:11px; }
+    .file-count { padding:5px 9px; border-radius:999px; background:#1e293b; color:#7dd3fc; font-size:12px; font-weight:bold; }
+    .file-items { display:grid; gap:8px; padding-top:10px; }
+    .file-item { display:grid; grid-template-columns:42px minmax(0,1fr) auto; align-items:center; gap:11px; padding:10px; border:1px solid #263449; border-radius:9px; background:#111c2f; }
+    .file-item-icon { width:42px; height:42px; display:grid; place-items:center; border-radius:9px; font-size:20px; }
+    .file-item-icon.image { background:#3b1d3d; }
+    .file-item-icon.video { background:#142c49; }
+    .file-item-name { overflow:hidden; color:#f1f5f9; font-size:13px; font-weight:600; text-overflow:ellipsis; white-space:nowrap; }
+    .file-item-meta { display:flex; flex-wrap:wrap; gap:6px; margin-top:5px; color:#94a3b8; font-size:11px; }
+    .file-meta-chip { padding:3px 7px; border-radius:999px; background:#1e293b; }
+    .file-delete { border:1px solid #7f1d1d; border-radius:7px; padding:8px 10px; background:#3b1118; color:#fecaca; font-weight:bold; cursor:pointer; }
+    .file-delete:hover { background:#991b1b; color:white; }
+    .file-empty { padding:18px; border:1px dashed #475569; border-radius:9px; color:#94a3b8; text-align:center; }
+    @media (max-width:520px) { .file-manager-toolbar { align-items:stretch; } .file-item { grid-template-columns:36px minmax(0,1fr) auto; gap:8px; padding:8px; } .file-item-icon { width:36px; height:36px; } }
+    body[data-active-tab="4"] button.save { display:none; }
+    .version-tag { display:inline-block; margin-left:8px; padding:3px 8px; border:1px solid #0ea5e9; border-radius:999px; color:#7dd3fc; font-size:12px; vertical-align:middle; }
+    .save-notice { margin:0 0 12px; padding:10px 12px; border-radius:8px; font-size:13px; font-weight:600; }
+    .release-notes { border-color:#0c4a6e; }
+    .release-notes ul { margin:8px 0 0; padding-left:20px; color:#cbd5e1; line-height:1.6; }
+</style>
+<script>
+    function switchTab(id) {
+        document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+        document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
+        document.getElementById('tab-' + id).classList.add('active');
+        document.getElementById('panel-' + id).classList.add('active');
+        document.body.dataset.activeTab = String(id);
+    }
+    async function showPerformance() {
+        const button = document.getElementById('performance_button');
+        const result = document.getElementById('performance_result');
+        button.disabled = true;
+        result.textContent = 'Đang đo...';
+        try {
+            const response = await fetch('/api/performance', {cache: 'no-store'});
+            if (!response.ok) throw new Error('HTTP ' + response.status);
+            const stats = await response.json();
+            const fps = Number.isFinite(stats.fps) ? stats.fps.toFixed(1) + ' FPS' : 'FPS: —';
+            const cpu = Number.isFinite(stats.cpu_percent) ? 'CPU: ' + stats.cpu_percent.toFixed(1) + '%' : 'CPU: không khả dụng';
+            result.textContent = fps + ' · ' + cpu;
+        } catch (error) {
+            result.textContent = 'Không đọc được thông số.';
+        } finally {
+            button.disabled = false;
+        }
+    }
+    function handleMappingModeChange() {
+        const portrait = document.getElementById('video_mode').value === 'portrait_crop';
+        document.getElementById('map_geometry').style.display = portrait ? 'none' : 'block';
+        document.getElementById('map_offsets').style.display = portrait ? 'none' : 'block';
+        document.getElementById('portrait_crop_help').style.display = portrait ? 'block' : 'none';
+    }
+    function constrainMappingGeometry() {
+        const w = document.getElementById('map_w');
+        const h = document.getElementById('map_h');
+        const x = document.getElementById('map_x');
+        const y = document.getElementById('map_y');
+        const width = Math.max(1, Math.min(1920, parseInt(w.value, 10) || 1920));
+        const height = Math.max(1, Math.min(1080, parseInt(h.value, 10) || 1080));
+        w.value = width;
+        h.value = height;
+        x.min = 0;
+        x.max = 1920 - width;
+        y.min = 0;
+        y.max = 1080 - height;
+        x.value = Math.max(0, Math.min(Number(x.max), parseInt(x.value, 10) || 0));
+        y.value = Math.max(0, Math.min(Number(y.max), parseInt(y.value, 10) || 0));
+    }
+    window.addEventListener('load', function() {
+        togglePosMode();
+        handleMappingModeChange();
+        constrainMappingGeometry();
+        const m = location.hash.match(/^#tab(\\d)$/);
+        if (m) {
+            switchTab(parseInt(m[1], 10));
+            if (m[1] === '4' && !fileListLoaded) loadFileList();
+        }
+    });
+    
+    function saveData() {
+        constrainMappingGeometry();
+        document.getElementById('post_mode').value = document.getElementById('video_mode').value;
+        ['w', 'h', 'x', 'y'].forEach(k => document.getElementById('post_'+k).value = document.getElementById('map_'+k).value);
+        document.getElementById('post_scale_mode').value = document.getElementById('scale_mode').value;
+        document.getElementById('post_effect').value = document.getElementById('global_effect').value;
+        document.getElementById('post_speed').value = document.getElementById('global_speed').value;
+        document.getElementById('post_text_raw').value = document.querySelector('.text').value;
+        document.getElementById('post_color').value = document.querySelector('.color').value;
+        document.getElementById('post_text_color_mode').value = document.getElementById('text_color_mode').value;
+        document.getElementById('post_color_cycle_seconds').value = document.getElementById('color_cycle_seconds').value;
+        document.getElementById('post_font').value = document.querySelector('.font').value;
+        document.getElementById('post_size').value = document.querySelector('.size').value;
+        document.getElementById('post_border').value = document.querySelector('.border').value;
+        document.getElementById('post_pos_v').value = document.getElementById('pos_v').value;
+        document.getElementById('post_pos_h').value = document.getElementById('pos_h').value;
+        document.getElementById('post_pos_margin').value = document.getElementById('pos_margin').value;
+        document.getElementById('post_fade').value = document.getElementById('fade').value;
+        document.getElementById('post_fade_duration').value = document.getElementById('fade_duration').value;
+        document.getElementById('post_text_x1').value = document.getElementById('text_x1').value;
+        document.getElementById('post_text_y1').value = document.getElementById('text_y1').value;
+        document.getElementById('post_text_x2').value = document.getElementById('text_x2').value;
+        document.getElementById('post_text_y2').value = document.getElementById('text_y2').value;
+        document.getElementById('post_text_scale_x').value = document.getElementById('text_scale_x').value;
+        document.getElementById('post_text_scale_y').value = document.getElementById('text_scale_y').value;
+        document.getElementById('post_pos_mode').value = document.getElementById('pos_mode').value;
+        document.getElementById('post_text_pos_x').value = document.getElementById('text_pos_x').value;
+        document.getElementById('post_text_pos_y').value = document.getElementById('text_pos_y').value;
+        document.getElementById('post_text_enabled').value = document.getElementById('text_enabled').value;
+        const activePanel = document.querySelector('.panel.active');
+        document.getElementById('post_return_tab').value = activePanel ? activePanel.id.replace('panel-', '') : '2';
+        const saveButton = document.querySelector('button.save');
+        if (saveButton) {
+            saveButton.disabled = true;
+            saveButton.textContent = 'ĐANG LƯU CẤU HÌNH...';
+        }
+        document.getElementById('mainForm').submit();
+    }
+
+    function togglePosMode() {
+        const mode = document.getElementById('pos_mode').value;
+        document.getElementById('custom_pos_row').style.display = (mode === 'custom') ? 'flex' : 'none';
+    }
+
+    function setTextRegionFull() {
+        document.getElementById('text_x1').value = 0;
+        document.getElementById('text_y1').value = 0;
+        document.getElementById('text_x2').value = 1920;
+        document.getElementById('text_y2').value = 1080;
+    }
+    function stepScale(axis, delta) {
+        const el = document.getElementById('text_scale_' + axis);
+        let v = parseInt(el.value || '100', 10) + delta;
+        v = Math.max(10, Math.min(300, v));
+        el.value = v;
+        document.getElementById('scale_' + axis + '_display').textContent = v;
+    }
+
+    let fileListLoaded = false;
+    let fileListData = {};
+    function formatDuration(sec) {
+        sec = Math.round(sec || 0);
+        const m = Math.floor(sec / 60), s = sec % 60;
+        return String(m).padStart(2,'0') + ':' + String(s).padStart(2,'0');
+    }
+    function formatSize(bytes) {
+        if (!bytes) return '0 MB';
+        return (bytes / 1024 / 1024).toFixed(1) + ' MB';
+    }
+    function escapeHtml(value) {
+        return String(value).replace(/[&<>"']/g, ch => ({
+            '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+        })[ch]);
+    }
+    function renderFileList() {
+        const el = document.getElementById('file-list-container');
+        const summary = document.getElementById('file-list-summary');
+        const searchInput = document.getElementById('file_search');
+        const query = searchInput ? searchInput.value.trim().toLowerCase() : '';
+        const catLabels = {DJ:'DJ', Bolero:'Bolero', AnhCuoi:'Ảnh Cưới', HieuUng:'Hiệu Ứng'};
+        const cats = Object.keys(fileListData);
+        if (cats.length === 0) {
+            summary.textContent = '';
+            el.innerHTML = '<div class="file-empty">Không tìm thấy USB đang cắm.</div>';
+            return;
+        }
+
+        let totalFiles = 0;
+        let totalImages = 0;
+        let html = '';
+        cats.forEach(cat => {
+            const items = (fileListData[cat] || []).filter(it => !query || it.name.toLowerCase().includes(query));
+            if (query && items.length === 0) return;
+            totalFiles += items.length;
+            totalImages += items.filter(it => it.codec === 'Ảnh').length;
+            html += `<section class="file-category-card">
+                <div class="file-category-head">
+                    <div class="file-category-name">
+                        <span class="file-category-icon">📁</span>
+                        <div><h4>${escapeHtml(catLabels[cat] || cat)}</h4><small>Nội dung trên USB</small></div>
+                    </div>
+                    <span class="file-count">${items.length} tệp</span>
+                </div>`;
+            if (items.length === 0) {
+                html += '<div class="file-empty" style="margin-top:10px;">Chưa có tệp trong danh mục này.</div>';
+            } else {
+                html += '<div class="file-items">';
+                items.forEach(it => {
+                    const safeName = escapeHtml(it.name);
+                    const safeCategory = escapeHtml(cat);
+                    const isImage = it.codec === 'Ảnh';
+                    const typeLabel = isImage ? 'ẢNH' : 'VIDEO';
+                    const icon = isImage ? '🖼️' : '▶';
+                    html += `<article class="file-item">
+                        <div class="file-item-icon ${isImage ? 'image' : 'video'}">${icon}</div>
+                        <div style="min-width:0;">
+                            <div class="file-item-name" title="${safeName}">${safeName}</div>
+                            <div class="file-item-meta">
+                                <span class="file-meta-chip">${typeLabel}</span>
+                                <span class="file-meta-chip">${formatDuration(it.duration)}</span>
+                                <span class="file-meta-chip">${formatSize(it.size)}</span>
+                            </div>
+                        </div>
+                        <button class="file-delete" data-category="${safeCategory}" data-name="${safeName}" onclick="deleteVideo(this.dataset.category,this.dataset.name)" aria-label="Xoá ${safeName}">Xoá</button>
+                    </article>`;
+                });
+                html += '</div>';
+            }
+            html += '</section>';
+        });
+        summary.textContent = `${totalFiles} tệp · ${totalImages} ảnh`;
+        el.innerHTML = html || '<div class="file-empty">Không tìm thấy tệp phù hợp.</div>';
+    }
+    function loadFileList() {
+        const el = document.getElementById('file-list-container');
+        const refresh = document.getElementById('file_refresh_button');
+        const summary = document.getElementById('file-list-summary');
+        el.innerHTML = '<div class="file-empty">Đang tải danh sách...</div>';
+        summary.textContent = '';
+        if (refresh) { refresh.disabled = true; refresh.textContent = 'Đang tải...'; }
+        fetch('/api/files', {cache: 'no-store'}).then(response => {
+            if (!response.ok) throw new Error('HTTP ' + response.status);
+            return response.json();
+        }).then(data => {
+            fileListData = data;
+            fileListLoaded = true;
+            renderFileList();
+        }).catch(() => {
+            fileListLoaded = false;
+            el.innerHTML = '<div class="file-empty">Không tải được danh sách. Hãy thử làm mới.</div>';
+        }).finally(() => {
+            if (refresh) { refresh.disabled = false; refresh.textContent = '↻ Làm mới'; }
+        });
+    }
+    function deleteVideo(category, filename) {
+        if (!confirm('Xoá file "' + filename + '"? Không thể hoàn tác.')) return;
+        fetch('/delete_video', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+            body: 'category=' + encodeURIComponent(category) + '&filename=' + encodeURIComponent(filename)
+        }).then(r => r.json()).then(res => {
+            if (res.ok) { loadFileList(); } else { alert('Xoá thất bại: ' + (res.error || '')); }
+        }).catch(() => alert('Xoá thất bại (lỗi kết nối).'));
+    }
+
+    const UPLOAD_ERROR_MSGS = {
+        loi_khong_co_usb: 'Không tìm thấy USB đang cắm.',
+        loi_sai_danh_muc: 'Danh mục không hợp lệ.',
+        loi_chua_chon_file: 'Chưa chọn file hoặc thiếu tên file.',
+        loi_sai_dinh_dang: 'Chỉ nhận video .mp4 .mkv .avi .mov .ts hoặc ảnh .jpg .jpeg .png .webp .bmp',
+        loi_qua_lon: 'File quá lớn (giới hạn 2GB/lần).',
+        loi_upload: 'Tải lên thất bại — kiểm tra kết nối hoặc dung lượng USB.'
+    };
+
+    function startVideoUpload() {
+        const fileInput = document.getElementById('upload_file_input');
+        const categorySelect = document.getElementById('upload_category');
+        if (!fileInput.files || fileInput.files.length === 0) {
+            alert('Chưa chọn file video hoặc ảnh.');
+            return;
+        }
+        const file = fileInput.files[0];
+        const formData = new FormData();
+        // QUAN TRỌNG: phải append 'category' TRƯỚC 'video_file' — trình duyệt giữ đúng thứ tự
+        // này khi mã hoá multipart, và server chỉ đọc được category nếu nó đến trước file.
+        formData.append('category', categorySelect.value);
+        formData.append('video_file', file, file.name);
+
+        const btn = document.getElementById('upload_submit_btn');
+        const wrap = document.getElementById('upload_progress_wrap');
+        const bar = document.getElementById('upload_progress_bar');
+        const text = document.getElementById('upload_progress_text');
+
+        btn.disabled = true;
+        btn.style.opacity = '0.6';
+        wrap.style.display = 'block';
+        bar.style.background = '#16a34a';
+        bar.style.width = '0%';
+        bar.textContent = '0%';
+        text.textContent = 'Đang tải lên "' + file.name + '"...';
+
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', '/upload_video', true);
+        xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
+
+        xhr.upload.onprogress = function(e) {
+            if (e.lengthComputable) {
+                const pct = Math.round((e.loaded / e.total) * 100);
+                bar.style.width = pct + '%';
+                bar.textContent = pct + '%';
+                text.textContent = 'Đang tải lên "' + file.name + '"... (' + formatSize(e.loaded) + ' / ' + formatSize(e.total) + ')';
+            }
+        };
+
+        xhr.onload = function() {
+            btn.disabled = false;
+            btn.style.opacity = '1';
+            let status = 'loi_upload';
+            try { status = JSON.parse(xhr.responseText).status; } catch (e) {}
+            if (status === 'ok') {
+                bar.style.width = '100%';
+                bar.textContent = '100%';
+                text.textContent = '✅ Tải lên thành công!';
+                fileInput.value = '';
+                fileListLoaded = false;
+                loadFileList();
+            } else {
+                bar.style.background = '#ef4444';
+                text.textContent = '❌ ' + (UPLOAD_ERROR_MSGS[status] || 'Tải lên thất bại.');
+            }
+        };
+        xhr.onerror = function() {
+            btn.disabled = false;
+            btn.style.opacity = '1';
+            bar.style.background = '#ef4444';
+            text.textContent = '❌ Lỗi kết nối khi đang tải lên.';
+        };
+
+        xhr.send(formData);
+    }
+</script>
+</head>
+<body>
+    <div class="header"><h2>🎛️ VJ TEXT STUDIO - HAITUEVENT <span class="version-tag">V___APP_VERSION___</span></h2></div>
+    <div class="tabs">
+        <div id="tab-1" class="tab" onclick="switchTab(1)">🎬 MAPPING & PIP</div>
+        <div id="tab-2" class="tab active" onclick="switchTab(2)">✨ VJ TEXT & HIỆU ỨNG</div>
+        <div id="tab-3" class="tab" onclick="switchTab(3)">📡 HỆ THỐNG</div>
+        <div id="tab-4" class="tab" onclick="switchTab(4); if(!fileListLoaded) loadFileList();">📁 QUẢN LÝ FILE</div>
+    </div>
+    
+    <div class="panel-container">
+        ___SAVE_NOTICE___
+        <!-- TAB 1: MAPPING -->
+        <div id="panel-1" class="panel">
+            <h3 style="margin-top:0; color:#38bdf8;">CẤU HÌNH XUẤT HDMI & PIP</h3>
+            <label>Chế độ hiển thị Video:</label>
+            <select id="video_mode" onchange="handleMappingModeChange()">
+                <option value="full" ___MODE_FULL___>Tràn viền (1920x1080)</option>
+                <option value="crop" ___MODE_CROP___>Mapping PIP (Scale & Pad HDMI)</option>
+                <option value="portrait_crop" ___MODE_PORTRAIT___>Màn dọc (crop giữa 9:16, phủ toàn output 1920×1080)</option>
+            </select>
+            <div class="row" id="map_geometry">
+                <div><label>Ngang (W):</label><input type="number" id="map_w" min="1" max="1920" value="___VAL_W___" onchange="constrainMappingGeometry()"></div>
+                <div><label>Cao (H):</label><input type="number" id="map_h" min="1" max="1080" value="___VAL_H___" onchange="constrainMappingGeometry()"></div>
+            </div>
+            <div class="row" id="map_offsets">
+                <div><label>Lệch Trái (X):</label><input type="number" id="map_x" min="0" max="1920" value="___VAL_X___" onchange="constrainMappingGeometry()"></div>
+                <div><label>Lệch Trên (Y):</label><input type="number" id="map_y" min="0" max="1080" value="___VAL_Y___" onchange="constrainMappingGeometry()"></div>
+            </div>
+            <p style="margin:-6px 0 12px;color:#94a3b8;font-size:12px;">Scale &amp; Pad giữ vùng trong output 1920×1080; X/Y sẽ được giới hạn để W/H không tràn khỏi khung.</p>
+            <p id="portrait_crop_help" style="display:none;color:#94a3b8;font-size:12px;">Crop giữa nguồn theo khung 9:16, sau đó kéo giãn phủ kín output HDMI 1920×1080. Chế độ này không dùng W/H/X/Y; processor LED tiếp tục xoay/map output như hiện tại.</p>
+            <label>📐 Kích thước hiển thị video (giữ cố định, lưu vào USB — không cần chỉnh lại khi tắt/bật máy):</label>
+            <select id="scale_mode">
+                <option value="0" ___SCALE_0___>Gốc (giữ tỉ lệ, có thể có viền đen)</option>
+                <option value="1" ___SCALE_1___>Tràn viền (lấp đầy, có thể méo hình)</option>
+                <option value="2" ___SCALE_2___>Zoom (giữ tỉ lệ, cắt viền để lấp đầy)</option>
+            </select>
+        </div>
+
+        <!-- TAB 2: VJ TEXT & EFFECTS -->
+        <div id="panel-2" class="panel active">
+            <div class="segment" style="border:2px solid ___TEXT_ENABLED_BORDER_COLOR___; margin-bottom:15px;">
+                <label style="color:___TEXT_ENABLED_BORDER_COLOR___; font-size:15px;">🔌 Bật/Tắt hiển thị chữ VJ trên màn hình:</label>
+                <select id="text_enabled" style="margin-bottom:5px;">
+                    <option value="off" ___TEXT_ENABLED_OFF___>⭕ Tắt (mặc định — không hiện chữ nào cả)</option>
+                    <option value="on" ___TEXT_ENABLED_ON___>✅ Bật</option>
+                </select>
+                <p style="margin:5px 0 0 0; color:#94a3b8; font-size:12px;">Bật rồi Lưu Cấu Hình sẽ được ghi vào USB — lần khởi động sau tự bật lại đúng như đã chọn.</p>
+            </div>
+            ___TEXT_RESET_MSG___
+            <form method="POST" action="/reset_text_settings"
+                  onsubmit="return confirm('Reset TOÀN BỘ cài đặt chữ VJ (chữ, font, màu, hiệu ứng, vị trí, vùng, tỉ lệ) về mặc định gốc? Không đụng tới cấu hình Mapping video.');"
+                  style="margin-bottom:15px;">
+                <button type="submit" style="width:100%; padding:12px; border:none; border-radius:8px; background:#ef4444; color:white; font-weight:bold; font-size:14px; cursor:pointer;">↺ RESET CÀI ĐẶT CHỮ (dùng khi lỡ chỉnh rối, cần về trạng thái chắc chắn hoạt động)</button>
+            </form>
+            <div style="background: #1e293b; padding: 15px; border-radius: 8px; margin-bottom: 15px; border: 1px solid #475569;">
+                <div class="row">
+                    <div style="flex: 2;">
+                        <label>🎬 Hiệu ứng chuyển động VJ:</label>
+                        <select id="global_effect">
+                            <option value="static" ___EFF_STATIC___>⏸️ Tĩnh (Hiệu ứng viền nổi khối)</option>
+                            <option value="scroll_left" ___EFF_SCROLL_L___>⬅️ Cuộn sang Trái (Marquee)</option>
+                            <option value="scroll_right" ___EFF_SCROLL_R___>➡️ Cuộn sang Phải</option>
+                            <option value="char_pop" ___EFF_POP___>🌊 Lượn Sóng (Wave từng chữ)</option>
+                            <option value="blink" ___EFF_BLINK___>✨ Nhấp nháy liên tục (Blink)</option>
+                            <option value="zoom" ___EFF_ZOOM___>🔍 Phóng to thu nhỏ nhịp nhàng</option>
+                            <option value="bounce" ___EFF_BOUNCE___>🏀 Nảy bóng (Bounce)</option>
+                            <option value="shake" ___EFF_SHAKE___>💥 Rung lắc (Shake / Impact)</option>
+                            <option value="rainbow_cycle" ___EFF_RAINBOW___>🌈 Đổi màu cầu vồng (Rainbow)</option>
+                            <option value="typewriter" ___EFF_TYPE___>⌨️ Gõ chữ (Typewriter)</option>
+                            <option value="slide_in" ___EFF_SLIDE___>🎯 Trượt vào & Dừng (Slide-in)</option>
+                        </select>
+                    </div>
+                    <div style="flex: 1;">
+                        <label>⚡ Tốc độ (1-10):</label>
+                        <input type="number" id="global_speed" min="1" max="10" value="___VAL_SPEED___">
+                    </div>
+                </div>
+                <div class="row">
+                    <div>
+                        <label>📍 Kiểu định vị chữ:</label>
+                        <select id="pos_mode" onchange="togglePosMode()">
+                            <option value="anchor" ___POSMODE_ANCHOR___>Theo vị trí neo (chọn nhanh Trên/Giữa/Dưới...)</option>
+                            <option value="custom" ___POSMODE_CUSTOM___>Toạ độ tuỳ chỉnh (chính xác từng pixel)</option>
+                        </select>
+                    </div>
+                </div>
+                <div class="row">
+                    <div>
+                        <label>↕️ Vị trí dọc (trong vùng):</label>
+                        <select id="pos_v">
+                            <option value="top" ___POSV_TOP___>Trên</option>
+                            <option value="middle" ___POSV_MID___>Giữa</option>
+                            <option value="bottom" ___POSV_BOT___>Dưới</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label>↔️ Vị trí ngang (trong vùng):</label>
+                        <select id="pos_h">
+                            <option value="left" ___POSH_L___>Trái</option>
+                            <option value="center" ___POSH_C___>Giữa</option>
+                            <option value="right" ___POSH_R___>Phải</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label>🎚️ Lề (px, chỉ áp dụng cho "Theo vị trí neo"):</label>
+                        <input type="number" id="pos_margin" min="0" max="500" value="___VAL_MARGIN___">
+                    </div>
+                </div>
+                <div class="row" id="custom_pos_row" style="display:___CUSTOM_POS_DISPLAY___;">
+                    <div><label>Toạ độ X (px, 0-1920):</label><input type="number" id="text_pos_x" min="0" max="1920" value="___VAL_TEXT_POS_X___"></div>
+                    <div><label>Toạ độ Y (px, 0-1080):</label><input type="number" id="text_pos_y" min="0" max="1080" value="___VAL_TEXT_POS_Y___"></div>
+                </div>
+                <div class="row">
+                    <div>
+                        <label>🌫️ Fade chuyển chữ:</label>
+                        <select id="fade">
+                            <option value="on" ___FADE_ON___>Bật (mượt, chuyên nghiệp)</option>
+                            <option value="off" ___FADE_OFF___>Tắt</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label>⏱️ Thời gian fade (giây):</label>
+                        <input type="number" id="fade_duration" min="0.2" max="2" step="0.1" value="___VAL_FADE_DUR___">
+                    </div>
+                </div>
+            </div>
+
+            <div class="segment" style="border:1px solid #f59e0b;">
+                <label style="color:#f59e0b;">📐 Vùng hiển thị chữ — né phần màn LED bị che tại hiện trường (điểm đầu = góc trên-trái, điểm cuối = góc dưới-phải, theo toạ độ 1920x1080). Vị trí/hiệu ứng cuộn ở trên sẽ chạy TRONG vùng này thay vì toàn màn hình:</label>
+                <div class="row">
+                    <div><label>Điểm đầu X1:</label><input type="number" id="text_x1" min="0" max="1920" value="___VAL_TEXT_X1___"></div>
+                    <div><label>Điểm đầu Y1:</label><input type="number" id="text_y1" min="0" max="1080" value="___VAL_TEXT_Y1___"></div>
+                </div>
+                <div class="row">
+                    <div><label>Điểm cuối X2:</label><input type="number" id="text_x2" min="0" max="1920" value="___VAL_TEXT_X2___"></div>
+                    <div><label>Điểm cuối Y2:</label><input type="number" id="text_y2" min="0" max="1080" value="___VAL_TEXT_Y2___"></div>
+                </div>
+                <button type="button" onclick="setTextRegionFull()" style="width:100%; padding:10px; margin-bottom:15px; border:none; border-radius:6px; background:#475569; color:white; font-weight:bold; cursor:pointer;">↺ Đặt lại Toàn Màn Hình (0,0 → 1920,1080)</button>
+
+                <label>📏 Tỉ lệ chữ riêng Ngang/Dọc — bù méo hình khi vùng Mapping PIP không đúng 16:9:</label>
+                <div class="row">
+                    <div>
+                        <label>Ngang: <span id="scale_x_display">___VAL_SCALE_X___</span>%</label>
+                        <div style="display:flex; gap:5px; margin-bottom:8px;">
+                            <button type="button" onclick="stepScale('x',-10)" style="flex:1; padding:14px 0; border:none; border-radius:6px; background:#475569; color:white; font-weight:bold; cursor:pointer;">−10</button>
+                            <button type="button" onclick="stepScale('x',-1)" style="flex:1; padding:14px 0; border:none; border-radius:6px; background:#475569; color:white; font-weight:bold; cursor:pointer;">−1</button>
+                            <button type="button" onclick="stepScale('x',1)" style="flex:1; padding:14px 0; border:none; border-radius:6px; background:#475569; color:white; font-weight:bold; cursor:pointer;">+1</button>
+                            <button type="button" onclick="stepScale('x',10)" style="flex:1; padding:14px 0; border:none; border-radius:6px; background:#475569; color:white; font-weight:bold; cursor:pointer;">+10</button>
+                        </div>
+                        <input type="number" id="text_scale_x" min="10" max="300" value="___VAL_SCALE_X___" oninput="document.getElementById('scale_x_display').textContent=this.value">
+                    </div>
+                    <div>
+                        <label>Dọc: <span id="scale_y_display">___VAL_SCALE_Y___</span>%</label>
+                        <div style="display:flex; gap:5px; margin-bottom:8px;">
+                            <button type="button" onclick="stepScale('y',-10)" style="flex:1; padding:14px 0; border:none; border-radius:6px; background:#475569; color:white; font-weight:bold; cursor:pointer;">−10</button>
+                            <button type="button" onclick="stepScale('y',-1)" style="flex:1; padding:14px 0; border:none; border-radius:6px; background:#475569; color:white; font-weight:bold; cursor:pointer;">−1</button>
+                            <button type="button" onclick="stepScale('y',1)" style="flex:1; padding:14px 0; border:none; border-radius:6px; background:#475569; color:white; font-weight:bold; cursor:pointer;">+1</button>
+                            <button type="button" onclick="stepScale('y',10)" style="flex:1; padding:14px 0; border:none; border-radius:6px; background:#475569; color:white; font-weight:bold; cursor:pointer;">+10</button>
+                        </div>
+                        <input type="number" id="text_scale_y" min="10" max="300" value="___VAL_SCALE_Y___" oninput="document.getElementById('scale_y_display').textContent=this.value">
+                    </div>
+                </div>
+            </div>
+            <div class="segment">
+                <label>✏️ Nội dung chữ VJ:</label>
+                <input type="text" class="text" value="___VAL_TEXT___">
+                <div class="row">
+                    <div>
+                        <label>🔠 Phông chữ (Tự quét từ USB/Fonts):</label>
+                        <select class="font">
+                            ___FONT_OPTIONS___
+                        </select>
+                    </div>
+                    <div style="max-width: 90px;"><label>🌈 Màu chữ:</label><input type="color" class="color" value="___VAL_COLOR___"></div>
+                </div>
+                <div class="row">
+                    <div style="flex: 1;"><label>📏 Cỡ chữ (px):</label><input type="number" class="size" value="___VAL_SIZE___"></div>
+                    <div style="flex: 2;">
+                        <label>🔳 Kiểu Viền & Hiệu ứng:</label>
+                        <select class="border">
+                            <option value="thick_black" ___BORD_BLACK___>Viền Đen Dày (Chống lẹm màn hình)</option>
+                            <option value="rainbow_outline" ___BORD_RAINBOW___>🌈 Viền cầu vồng nhẹ (không Glow)</option>
+                            <option value="pulse_outline" ___BORD_PULSE___>🌬️ Viền thở chậm (đen, không Glow)</option>
+                            <option value="double_edge" ___BORD_DOUBLE___>🌓 Viền kép màu (nét + bóng, không Glow)</option>
+                            <option value="contrast_outline" ___BORD_CONTRAST___>⚫⚪ Viền tương phản tự chọn (không Glow)</option>
+                            <option value="glow" ___BORD_GLOW___>🌟 Phát Sáng Neon (Glow)</option>
+                            <option value="shadow_3d" ___BORD_3D___>🧊 Đổ bóng khối 3D</option>
+                            <option value="outline_white" ___BORD_WHITE___>⬜ Viền Trắng Dày (Tương phản mạnh)</option>
+                            <option value="chunky_glow" ___BORD_CHUNKY___>💪 Viền Chunky + Glow (Nổi khối đậm)</option>
+                            <option value="metal_chrome" ___BORD_METAL___>🔩 Kim Loại Chrome</option>
+                            <option value="none" ___BORD_NONE___>Không viền</option>
+                        </select>
+                    </div>
+                </div>
+                <div class="segment">
+                    <label>🎨 Màu chữ tự động:</label>
+                    <div class="row">
+                        <div>
+                            <select id="text_color_mode">
+                                <option value="fixed" ___TEXT_COLOR_FIXED___>Màu cố định theo ô chọn màu</option>
+                                <option value="rainbow" ___TEXT_COLOR_RAINBOW___>Cầu vồng tự động</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label>⏱️ Thời gian cho 1 vòng màu (3–120 giây):</label>
+                            <input type="number" id="color_cycle_seconds" min="3" max="120" value="___COLOR_CYCLE_SECONDS___">
+                        </div>
+                    </div>
+                    <p style="margin:0;color:#94a3b8;font-size:12px;">Màu chữ chạy mượt độc lập với hiệu ứng chuyển động. Ở chế độ tự động, thời gian nhỏ hơn = đổi màu nhanh hơn.</p>
+                </div>
+                ___UPLOAD_MSG___
+                <form method="POST" action="/upload_font" enctype="multipart/form-data" style="margin-top:5px;">
+                    <label>⬆️ Tải font (.ttf / .otf) thẳng lên USB (không cần rút USB ra cắm vào máy tính):</label>
+                    <div class="row" style="align-items:flex-end;">
+                        <div style="flex:2; margin-bottom:0;">
+                            <input type="file" name="font_file" accept=".ttf,.otf" required style="margin-bottom:0; padding:10px;">
+                        </div>
+                        <div style="flex:1; margin-bottom:0;">
+                            <button type="submit" style="width:100%; padding:12px; border:none; border-radius:6px; background:#16a34a; color:white; font-weight:bold; cursor:pointer;">Tải lên</button>
+                        </div>
+                    </div>
+                </form>
+            </div>
+        </div>
+
+        <!-- TAB 3: HỆ THỐNG -->
+        <div id="panel-3" class="panel">
+            <h3 style="margin-top:0; color:#38bdf8;">TRẠNG THÁI HỆ THỐNG</h3>
+            <p>Thương hiệu: <b style="color:#38bdf8">HaiTuEvent.com</b></p>
+            <p>Trạng thái tự động lưu USB: <span style="background:#10b981;color:#fff;padding:2px 8px;border-radius:10px;">ĐÃ KÍCH HOẠT</span></p>
+
+            <div class="segment release-notes">
+                <h4 style="margin:0;color:#38bdf8;">📋 VERSION 2.0 — GHI CHÚ CẬP NHẬT</h4>
+                <ul>
+                    <li>Mapping Scale &amp; Pad được giới hạn trong khung 1920×1080 và áp dụng lại khi chuyển media.</li>
+                    <li>Thêm chế độ crop giữa màn dọc 9:16, xuất phủ toàn khung 1920×1080.</li>
+                    <li>Hỗ trợ tải và phát ảnh rời cùng video; ảnh tự chuyển sau 10 giây.</li>
+                    <li>Làm mới quản lý file, tăng vùng bấm điều hướng và bổ sung FPS/CPU.</li>
+                </ul>
+            </div>
+
+            <div class="segment" style="margin-top:15px;">
+                <h4 style="margin:0 0 10px 0; color:#38bdf8;">🔊 ÂM LƯỢNG</h4>
+                <p style="text-align:center; font-size:32px; font-weight:bold; margin:5px 0; color:#00ff00;">___VOLUME_DISPLAY___%</p>
+                <div style="display:flex; gap:8px;">
+                    <form method="POST" action="/adjust_volume" style="flex:1; margin:0;"><input type="hidden" name="delta" value="-10"><button type="submit" style="width:100%; padding:16px 0; border:none; border-radius:8px; background:#475569; color:white; font-weight:bold; font-size:16px; cursor:pointer;">− 10</button></form>
+                    <form method="POST" action="/adjust_volume" style="flex:1; margin:0;"><input type="hidden" name="delta" value="-5"><button type="submit" style="width:100%; padding:16px 0; border:none; border-radius:8px; background:#475569; color:white; font-weight:bold; font-size:16px; cursor:pointer;">− 5</button></form>
+                    <form method="POST" action="/adjust_volume" style="flex:1; margin:0;"><input type="hidden" name="delta" value="5"><button type="submit" style="width:100%; padding:16px 0; border:none; border-radius:8px; background:#0284c7; color:white; font-weight:bold; font-size:16px; cursor:pointer;">+ 5</button></form>
+                    <form method="POST" action="/adjust_volume" style="flex:1; margin:0;"><input type="hidden" name="delta" value="10"><button type="submit" style="width:100%; padding:16px 0; border:none; border-radius:8px; background:#0284c7; color:white; font-weight:bold; font-size:16px; cursor:pointer;">+ 10</button></form>
+                </div>
+            </div>
+
+            <div class="segment" style="margin-top:15px;">
+                <h4 style="margin:0 0 10px 0; color:#38bdf8;">📡 THÔNG TIN MẠNG</h4>
+                <p style="margin:4px 0;">Tên máy: <b>___NET_HOSTNAME___</b></p>
+                <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:4px 0;">
+                    <p style="margin:0;">Địa chỉ IP: <b style="color:#00ff00">___NET_IP___</b></p>
+                    <button id="performance_button" type="button" onclick="showPerformance()" style="padding:8px 12px;border:0;border-radius:6px;background:#2563eb;color:white;font-weight:bold;cursor:pointer;white-space:nowrap;">📊 XEM FPS / CPU</button>
+                    <span id="performance_result" aria-live="polite" style="color:#cbd5e1;"></span>
+                </div>
+                <p style="margin:4px 0;">Wi-Fi: <b>___NET_SSID___</b></p>
+                <p style="margin:4px 0;">Chế độ Wi-Fi: <b>___NET_WIFI_MODE___</b></p>
+                <p style="margin:8px 0 0 0; color:#94a3b8; font-size:12px;">Truy cập trang này từ thiết bị khác qua: http://___NET_IP___:8080</p>
+            </div>
+
+            ___RESTART_MSG___
+            <form method="POST" action="/restart_player"
+                  onsubmit="return confirm('Khởi động lại trình phát video? Video và chữ VJ sẽ tạm dừng vài giây rồi tự chạy lại.');"
+                  style="margin-top:15px;">
+                <button type="submit" style="width:100%; padding:14px; border:none; border-radius:8px; background:#ea580c; color:white; font-weight:bold; font-size:15px; cursor:pointer;">🔄 KHỞI ĐỘNG LẠI TRÌNH PHÁT</button>
+            </form>
+
+            ___WIFI_MSG___
+            <form method="POST" action="/enable_wifi_ap" style="margin-top:10px;">
+                <button type="submit" style="width:100%; padding:14px; border:none; border-radius:8px; background:#10b981; color:white; font-weight:bold; font-size:15px; cursor:pointer;">📡 BẬT TRẠM PHÁT WI-FI DỰ PHÒNG</button>
+            </form>
+        </div>
+
+        <!-- TAB 4: QUẢN LÝ FILE -->
+        <div id="panel-4" class="panel">
+            <h3 style="margin-top:0; color:#38bdf8;">📁 QUẢN LÝ FILE TRÊN USB</h3>
+            ___VIDEO_UPLOAD_MSG___
+            <div class="segment">
+                <label>⬆️ Tải video hoặc ảnh lên USB</label>
+                <p style="margin:-2px 0 10px;color:#94a3b8;font-size:12px;">Chọn danh mục đích. Ảnh tĩnh sẽ tự chuyển sau 10 giây.</p>
+                <select id="upload_category" name="category" required>
+                    <option value="DJ">DJ</option>
+                    <option value="Bolero">Bolero</option>
+                    <option value="AnhCuoi">Ảnh Cưới</option>
+                    <option value="HieuUng">Hiệu Ứng</option>
+                </select>
+                <input type="file" id="upload_file_input" accept=".mp4,.mkv,.avi,.mov,.ts,.jpg,.jpeg,.png,.webp,.bmp" style="padding:10px;">
+                <button type="button" id="upload_submit_btn" onclick="startVideoUpload()" style="width:100%; padding:14px; border:none; border-radius:8px; background:#16a34a; color:white; font-weight:bold; font-size:15px; cursor:pointer;">Tải video / ảnh lên</button>
+                <div id="upload_progress_wrap" style="display:none; margin-top:12px;">
+                    <div style="background:#0f172a; border-radius:8px; overflow:hidden; height:30px; border:1px solid #334155;">
+                        <div id="upload_progress_bar" style="background:#16a34a; height:100%; width:0%; transition:width 0.15s; display:flex; align-items:center; justify-content:center; color:white; font-weight:bold; font-size:13px; white-space:nowrap;">0%</div>
+                    </div>
+                    <p id="upload_progress_text" style="text-align:center; margin:8px 0 0 0; color:#94a3b8; font-size:12px;"></p>
+                </div>
+            </div>
+            <div class="file-manager-toolbar">
+                <input class="file-search" id="file_search" type="search" placeholder="🔎 Tìm tên tệp..." oninput="renderFileList()">
+                <button class="file-refresh" id="file_refresh_button" type="button" onclick="loadFileList()">↻ Làm mới</button>
+            </div>
+            <p class="file-summary" id="file-list-summary"></p>
+            <div id="file-list-container" style="color:#94a3b8;">Đang tải danh sách file...</div>
+        </div>
+    </div>
+    
+    <form method="POST" id="mainForm" style="display:none;">
+        <input type="hidden" name="mode" id="post_mode">
+        <input type="hidden" name="w" id="post_w"><input type="hidden" name="h" id="post_h">
+        <input type="hidden" name="x" id="post_x"><input type="hidden" name="y" id="post_y">
+        <input type="hidden" name="scale_mode" id="post_scale_mode">
+        <input type="hidden" name="effect" id="post_effect">
+        <input type="hidden" name="speed" id="post_speed">
+        <input type="hidden" name="text_raw" id="post_text_raw">
+        <input type="hidden" name="color" id="post_color">
+        <input type="hidden" name="text_color_mode" id="post_text_color_mode">
+        <input type="hidden" name="color_cycle_seconds" id="post_color_cycle_seconds">
+        <input type="hidden" name="font" id="post_font">
+        <input type="hidden" name="size" id="post_size">
+        <input type="hidden" name="border" id="post_border">
+        <input type="hidden" name="pos_v" id="post_pos_v">
+        <input type="hidden" name="pos_h" id="post_pos_h">
+        <input type="hidden" name="pos_margin" id="post_pos_margin">
+        <input type="hidden" name="fade" id="post_fade">
+        <input type="hidden" name="fade_duration" id="post_fade_duration">
+        <input type="hidden" name="text_x1" id="post_text_x1">
+        <input type="hidden" name="text_y1" id="post_text_y1">
+        <input type="hidden" name="text_x2" id="post_text_x2">
+        <input type="hidden" name="text_y2" id="post_text_y2">
+        <input type="hidden" name="text_scale_x" id="post_text_scale_x">
+        <input type="hidden" name="text_scale_y" id="post_text_scale_y">
+        <input type="hidden" name="pos_mode" id="post_pos_mode">
+        <input type="hidden" name="text_pos_x" id="post_text_pos_x">
+        <input type="hidden" name="text_pos_y" id="post_text_pos_y">
+        <input type="hidden" name="text_enabled" id="post_text_enabled">
+        <input type="hidden" name="return_tab" id="post_return_tab" value="2">
+    </form>
+    <button class="save" onclick="saveData()">🚀 LƯU CẤU HÌNH & TỰ ĐỘNG BẢO LƯU VÀO USB</button>
+</body></html>"""
+
+class WebHandler(BaseHTTPRequestHandler):
+    def check_auth(self):
+        if self.headers.get('Authorization') != AUTH_KEY:
+            self.send_response(401)
+            self.send_header('WWW-Authenticate', 'Basic realm="HaiTuEvent Kiosk"')
+            self.end_headers()
+            return False
+        return True
+    def log_message(self, format, *args): pass
+    
+    def do_GET(self):
+        if not self.check_auth(): return
+        req_path = urllib.parse.urlsplit(self.path).path
+        if req_path == "/api/files":
+            self.handle_list_files()
+            return
+        if req_path == "/api/performance":
+            self.handle_performance()
+            return
+        # FIX BUG: KHÔNG gọi sync_usb_config() ở đây nữa.
+        # sync_usb_config() -> find_usb_path() -> mount_usbs() thực hiện umount/lsblk/mount/chmod
+        # trên TOÀN BỘ USB mỗi khi trang web được load — mà trang này tự load lại ngay sau khi
+        # bấm "LƯU CẤU HÌNH" (do POST redirect 303 về "/"). Việc unmount/remount USB liên tục
+        # trong lúc video đang phát TỪ CHÍNH USB đó gây tranh chấp I/O -> video bị giật mỗi lần lưu.
+        # Việc đồng bộ cấu hình từ USB giờ chỉ chạy khi khởi động (auto_start) hoặc khi bấm nút
+        # "USB" trên màn hình kiosk (reload_usb) — những lúc video không đang phát liên tục.
+        
+        config = {
+            "mode": "full", "w": 1920, "h": 1080, "x": 0, "y": 0, "scale_mode": 0,
+            "effect": "static", "speed": 5, "text_raw": "Màn Hình Led Hải Tú", 
+            "font": "Arial Black", "color": "#00ffff", "size": 80, "border": "thick_black",
+            "pos_v": "bottom", "pos_h": "center", "pos_margin": 80, "fade": "on", "fade_duration": 0.3,
+            "text_x1": 0, "text_y1": 0, "text_x2": 1920, "text_y2": 1080,
+            "text_scale_x": 100, "text_scale_y": 100,
+            "pos_mode": "anchor", "text_pos_x": 960, "text_pos_y": 1000,
+            "text_enabled": "off"
+        }
+        try:
+            if os.path.exists(JSON_FILE):
+                with open(JSON_FILE, "r", encoding="utf-8") as f: config.update(json.load(f))
+        except: pass
+
+        html = HTML_TEMPLATE
+        html = html.replace("___MODE_FULL___", "selected" if config.get('mode') == 'full' else "")
+        html = html.replace("___MODE_CROP___", "selected" if config.get('mode') == 'crop' else "")
+        html = html.replace("___MODE_PORTRAIT___", "selected" if config.get('mode') == 'portrait_crop' else "")
+        html = html.replace("___VAL_W___", str(config.get('w', 1920)))
+        html = html.replace("___VAL_H___", str(config.get('h', 1080)))
+        html = html.replace("___VAL_X___", str(config.get('x', 0)))
+        html = html.replace("___VAL_Y___", str(config.get('y', 0)))
+        sm = safe_int(config.get('scale_mode', 0), 0, lo=0, hi=2)
+        html = html.replace("___SCALE_0___", "selected" if sm == 0 else "")
+        html = html.replace("___SCALE_1___", "selected" if sm == 1 else "")
+        html = html.replace("___SCALE_2___", "selected" if sm == 2 else "")
+        
+        html = html.replace("___EFF_STATIC___", "selected" if config.get('effect') == 'static' else "")
+        html = html.replace("___EFF_SCROLL_L___", "selected" if config.get('effect') == 'scroll_left' else "")
+        html = html.replace("___EFF_SCROLL_R___", "selected" if config.get('effect') == 'scroll_right' else "")
+        html = html.replace("___EFF_POP___", "selected" if config.get('effect') == 'char_pop' else "")
+        html = html.replace("___EFF_BLINK___", "selected" if config.get('effect') == 'blink' else "")
+        html = html.replace("___EFF_ZOOM___", "selected" if config.get('effect') == 'zoom' else "")
+        html = html.replace("___EFF_BOUNCE___", "selected" if config.get('effect') == 'bounce' else "")
+        html = html.replace("___EFF_SHAKE___", "selected" if config.get('effect') == 'shake' else "")
+        html = html.replace("___EFF_RAINBOW___", "selected" if config.get('effect') == 'rainbow_cycle' else "")
+        html = html.replace("___EFF_TYPE___", "selected" if config.get('effect') == 'typewriter' else "")
+        html = html.replace("___EFF_SLIDE___", "selected" if config.get('effect') == 'slide_in' else "")
+        
+        html = html.replace("___VAL_SPEED___", str(config.get('speed', 5)))
+        html = html.replace("___VAL_TEXT___", config.get('text_raw', 'Màn Hình Led Hải Tú'))
+        html = html.replace("___VAL_COLOR___", config.get('color', '#00ffff'))
+        text_color_mode = config.get('text_color_mode', 'fixed')
+        if text_color_mode not in ('fixed', 'rainbow'):
+            text_color_mode = 'fixed'
+        html = html.replace("___TEXT_COLOR_FIXED___", "selected" if text_color_mode == 'fixed' else "")
+        html = html.replace("___TEXT_COLOR_RAINBOW___", "selected" if text_color_mode == 'rainbow' else "")
+        html = html.replace("___COLOR_CYCLE_SECONDS___", str(safe_int(config.get('color_cycle_seconds', 24), 24, lo=3, hi=120)))
+        html = html.replace("___VAL_SIZE___", str(config.get('size', 80)))
+        
+        b_val = config.get('border', 'thick_black')
+        html = html.replace("___BORD_BLACK___", "selected" if b_val == 'thick_black' else "")
+        html = html.replace("___BORD_RAINBOW___", "selected" if b_val == 'rainbow_outline' else "")
+        html = html.replace("___BORD_PULSE___", "selected" if b_val == 'pulse_outline' else "")
+        html = html.replace("___BORD_DOUBLE___", "selected" if b_val == 'double_edge' else "")
+        html = html.replace("___BORD_CONTRAST___", "selected" if b_val == 'contrast_outline' else "")
+        html = html.replace("___BORD_GLOW___", "selected" if b_val == 'glow' else "")
+        html = html.replace("___BORD_3D___", "selected" if b_val == 'shadow_3d' else "")
+        html = html.replace("___BORD_WHITE___", "selected" if b_val == 'outline_white' else "")
+        html = html.replace("___BORD_CHUNKY___", "selected" if b_val == 'chunky_glow' else "")
+        html = html.replace("___BORD_METAL___", "selected" if b_val == 'metal_chrome' else "")
+        html = html.replace("___BORD_NONE___", "selected" if b_val == 'none' else "")
+
+        pv = config.get('pos_v', 'bottom')
+        html = html.replace("___POSV_TOP___", "selected" if pv == 'top' else "")
+        html = html.replace("___POSV_MID___", "selected" if pv == 'middle' else "")
+        html = html.replace("___POSV_BOT___", "selected" if pv == 'bottom' else "")
+        ph = config.get('pos_h', 'center')
+        html = html.replace("___POSH_L___", "selected" if ph == 'left' else "")
+        html = html.replace("___POSH_C___", "selected" if ph == 'center' else "")
+        html = html.replace("___POSH_R___", "selected" if ph == 'right' else "")
+        html = html.replace("___VAL_MARGIN___", str(config.get('pos_margin', 80)))
+        fade_val = config.get('fade', 'on')
+        html = html.replace("___FADE_ON___", "selected" if fade_val == 'on' else "")
+        html = html.replace("___FADE_OFF___", "selected" if fade_val == 'off' else "")
+        html = html.replace("___VAL_FADE_DUR___", str(config.get('fade_duration', 0.3)))
+        html = html.replace("___VAL_TEXT_X1___", str(config.get('text_x1', 0)))
+        html = html.replace("___VAL_TEXT_Y1___", str(config.get('text_y1', 0)))
+        html = html.replace("___VAL_TEXT_X2___", str(config.get('text_x2', 1920)))
+        html = html.replace("___VAL_TEXT_Y2___", str(config.get('text_y2', 1080)))
+        html = html.replace("___VAL_SCALE_X___", str(config.get('text_scale_x', 100)))
+        html = html.replace("___VAL_SCALE_Y___", str(config.get('text_scale_y', 100)))
+        pos_mode_val = config.get('pos_mode', 'anchor')
+        html = html.replace("___POSMODE_ANCHOR___", "selected" if pos_mode_val == 'anchor' else "")
+        html = html.replace("___POSMODE_CUSTOM___", "selected" if pos_mode_val == 'custom' else "")
+        html = html.replace("___CUSTOM_POS_DISPLAY___", "flex" if pos_mode_val == 'custom' else "none")
+        html = html.replace("___VAL_TEXT_POS_X___", str(config.get('text_pos_x', 960)))
+        html = html.replace("___VAL_TEXT_POS_Y___", str(config.get('text_pos_y', 1000)))
+        text_enabled_val = config.get('text_enabled', 'off')
+        html = html.replace("___TEXT_ENABLED_ON___", "selected" if text_enabled_val == 'on' else "")
+        html = html.replace("___TEXT_ENABLED_OFF___", "selected" if text_enabled_val == 'off' else "")
+        html = html.replace("___TEXT_ENABLED_BORDER_COLOR___", "#16a34a" if text_enabled_val == 'on' else "#ef4444")
+
+        text_reset_status = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get('text_reset', [None])[0]
+        if text_reset_status == "ok":
+            text_reset_banner = '<div style="background:#16a34a;color:white;padding:10px;border-radius:6px;margin-bottom:15px;font-weight:bold;">✅ Đã reset cài đặt chữ VJ về mặc định.</div>'
+        elif text_reset_status == "loi":
+            text_reset_banner = '<div style="background:#ef4444;color:white;padding:10px;border-radius:6px;margin-bottom:15px;font-weight:bold;">❌ Reset thất bại — kiểm tra kiosk_error.log.</div>'
+        else:
+            text_reset_banner = ""
+        html = html.replace("___TEXT_RESET_MSG___", text_reset_banner)
+
+        # Dynamic Fonts từ hệ thống và USB
+        fonts = get_available_fonts()
+        current_font = config.get('font', 'Arial Black')
+        font_options = "".join([f'<option value="{f}" {"selected" if f == current_font else ""}>{f}</option>' for f in fonts])
+        html = html.replace("___FONT_OPTIONS___", font_options)
+
+        upload_status = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get('font_upload', [None])[0]
+        upload_msgs = {
+            "ok": ("#16a34a", "✅ Tải font lên USB thành công! Font đã có trong danh sách chọn."),
+            "loi_khong_co_usb": ("#ef4444", "❌ Không tìm thấy USB đang cắm — cắm USB rồi thử lại."),
+            "loi_chua_chon_file": ("#ef4444", "❌ Chưa chọn file, hoặc file rỗng."),
+            "loi_sai_dinh_dang": ("#ef4444", "❌ Chỉ nhận file .ttf hoặc .otf."),
+            "loi_ghi_usb": ("#ef4444", "❌ Ghi font vào USB thất bại — kiểm tra kiosk_error.log."),
+        }
+        if upload_status in upload_msgs:
+            color, text = upload_msgs[upload_status]
+            banner = f'<div style="background:{color};color:white;padding:10px;border-radius:6px;margin-bottom:15px;font-weight:bold;">{text}</div>'
+        else:
+            banner = ""
+        html = html.replace("___UPLOAD_MSG___", banner)
+
+        # Âm lượng hiện tại (Tab HỆ THỐNG)
+        current_vol = get_volume()
+        html = html.replace("___VOLUME_DISPLAY___", str(current_vol) if current_vol is not None else "?")
+
+        html = html.replace("___APP_VERSION___", APP_VERSION)
+        save_status = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get('config_save', [''])[0]
+        save_notices = {
+            "ok": ('#14532d', '✅ Đã lưu cấu hình trên Pi và sao lưu vào USB.'),
+            "usb_warning": ('#713f12', '⚠️ Đã lưu trên Pi nhưng chưa sao lưu được vào USB.'),
+            "error": ('#7f1d1d', '❌ Không lưu được cấu hình trên Pi. Kiểm tra kiosk_error.log.'),
+        }
+        if save_status in save_notices:
+            notice_color, notice_text = save_notices[save_status]
+            save_notice = f'<div class="save-notice" style="background:{notice_color};color:white;">{notice_text}</div>'
+        else:
+            save_notice = ""
+        html = html.replace("___SAVE_NOTICE___", save_notice)
+
+        # Thông tin mạng (Tab HỆ THỐNG)
+        net = get_network_info()
+        html = html.replace("___NET_HOSTNAME___", net["hostname"])
+        html = html.replace("___NET_IP___", net["ip"])
+        html = html.replace("___NET_SSID___", net["ssid"] or "Không dùng Wi-Fi (hoặc dùng dây LAN)")
+        wifi_mode = get_wifi_mode()
+        wifi_mode_text = {"ap": "🟢 Đang phát Wi-Fi dự phòng (AP)", "client": "Đang kết nối mạng bình thường"}.get(wifi_mode, "Không xác định")
+        html = html.replace("___NET_WIFI_MODE___", wifi_mode_text)
+
+        restart_status = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get('player_restart', [None])[0]
+        if restart_status == "ok":
+            restart_banner = '<div style="background:#16a34a;color:white;padding:10px;border-radius:6px;margin-top:15px;font-weight:bold;">✅ Đã gửi lệnh khởi động lại trình phát — chờ vài giây rồi kiểm tra màn hình.</div>'
+        elif restart_status == "loi":
+            restart_banner = '<div style="background:#ef4444;color:white;padding:10px;border-radius:6px;margin-top:15px;font-weight:bold;">❌ Khởi động lại thất bại — kiểm tra kiosk_error.log.</div>'
+        else:
+            restart_banner = ""
+        html = html.replace("___RESTART_MSG___", restart_banner)
+
+        wifi_status = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get('wifi_ap', [None])[0]
+        if wifi_status == "ok":
+            wifi_banner = f'<div style="background:#16a34a;color:white;padding:10px;border-radius:6px;margin-top:10px;font-weight:bold;">✅ Đã bật trạm phát Wi-Fi \'{WIFI_AP_SSID}\'. Mật khẩu: {WIFI_AP_PASSWORD}</div>'
+        elif wifi_status == "loi":
+            wifi_banner = '<div style="background:#ef4444;color:white;padding:10px;border-radius:6px;margin-top:10px;font-weight:bold;">❌ Bật trạm phát thất bại — kiểm tra card Wi-Fi, NetworkManager và kiosk_error.log.</div>'
+        else:
+            wifi_banner = ""
+        html = html.replace("___WIFI_MSG___", wifi_banner)
+
+        video_upload_status = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get('video_upload', [None])[0]
+        video_upload_msgs = {
+            "ok": ("#16a34a", "✅ Tải video/ảnh lên thành công!"),
+            "loi_khong_co_usb": ("#ef4444", "❌ Không tìm thấy USB đang cắm — cắm USB rồi thử lại."),
+            "loi_sai_danh_muc": ("#ef4444", "❌ Danh mục không hợp lệ."),
+            "loi_chua_chon_file": ("#ef4444", "❌ Chưa chọn file, hoặc thiếu tên file."),
+            "loi_sai_dinh_dang": ("#ef4444", "❌ Chỉ nhận video .mp4 .mkv .avi .mov .ts hoặc ảnh .jpg .jpeg .png .webp .bmp"),
+            "loi_qua_lon": ("#ef4444", "❌ File quá lớn (giới hạn 2GB/lần)."),
+            "loi_upload": ("#ef4444", "❌ Tải lên thất bại — kiểm tra kiosk_error.log."),
+        }
+        if video_upload_status in video_upload_msgs:
+            color, text = video_upload_msgs[video_upload_status]
+            video_banner = f'<div style="background:{color};color:white;padding:10px;border-radius:6px;margin-bottom:15px;font-weight:bold;">{text}</div>'
+        else:
+            video_banner = ""
+        html = html.replace("___VIDEO_UPLOAD_MSG___", video_banner)
+
+        self.send_response(200)
+        self.send_header('Content-type', 'text/html; charset=utf-8')
+        self.send_header('Cache-Control', 'no-store')
+        self.end_headers()
+        self.wfile.write(html.encode('utf-8'))
+
+    def do_POST(self):
+        if not self.check_auth(): return
+        req_path = urllib.parse.urlsplit(self.path).path
+        if req_path == "/upload_font":
+            self.handle_font_upload()
+            return
+        if req_path == "/restart_player":
+            self.handle_restart_player()
+            return
+        if req_path == "/enable_wifi_ap":
+            self.handle_enable_wifi_ap()
+            return
+        if req_path == "/upload_video":
+            self.handle_upload_video()
+            return
+        if req_path == "/delete_video":
+            self.handle_delete_video()
+            return
+        if req_path == "/adjust_volume":
+            self.handle_adjust_volume()
+            return
+        if req_path == "/reset_text_settings":
+            self.handle_reset_text_settings()
+            return
+        content_length = safe_int(self.headers.get('Content-Length'), 0, lo=0, hi=1_000_000)
+        raw_body = self.rfile.read(content_length).decode('utf-8', errors='replace')
+        parsed = urllib.parse.parse_qs(raw_body)
+        return_tab = parsed.get('return_tab', ['2'])[0]
+        if return_tab not in ('1', '2', '3', '4'):
+            return_tab = '2'
+
+        text_raw = parsed.get('text_raw', ['Màn Hình Led Hải Tú'])[0][:200]  # chặn text quá dài làm vỡ layout
+        c = parsed.get('color', ['#00ffff'])[0]
+        if not HEX_COLOR_RE.match(c): c = "#00ffff"  # chặn màu sai định dạng gây crash khi cắt chuỗi
+        f = parsed.get('font', ['Arial Black'])[0].replace("\\", "").replace("{", "").replace("}", "")
+        s = safe_int(parsed.get('size', ['80'])[0], 80, lo=10, hi=300)
+        b = parsed.get('border', ['thick_black'])[0]
+        if b not in ("thick_black", "rainbow_outline", "pulse_outline", "double_edge", "contrast_outline", "glow", "shadow_3d", "outline_white", "chunky_glow", "metal_chrome", "none"): b = "thick_black"
+        effect = parsed.get('effect', ['static'])[0]
+        if effect not in ("static", "scroll_left", "scroll_right", "char_pop", "blink", "zoom",
+                           "bounce", "shake", "rainbow_cycle", "typewriter", "slide_in"): effect = "static"
+        speed = safe_int(parsed.get('speed', ['5'])[0], 5, lo=1, hi=10)
+        text_color_mode = parsed.get('text_color_mode', ['fixed'])[0]
+        if text_color_mode not in ("fixed", "rainbow"): text_color_mode = "fixed"
+        color_cycle_seconds = safe_int(parsed.get('color_cycle_seconds', ['24'])[0], 24, lo=3, hi=120)
+
+        pos_v = parsed.get('pos_v', ['bottom'])[0]
+        if pos_v not in ("top", "middle", "bottom"): pos_v = "bottom"
+        pos_h = parsed.get('pos_h', ['center'])[0]
+        if pos_h not in ("left", "center", "right"): pos_h = "center"
+        pos_margin = safe_int(parsed.get('pos_margin', ['80'])[0], 80, lo=0, hi=500)
+        fade = parsed.get('fade', ['on'])[0]
+        if fade not in ("on", "off"): fade = "on"
+        try:
+            fade_duration = float(parsed.get('fade_duration', ['0.3'])[0])
+        except (TypeError, ValueError):
+            fade_duration = 0.3
+        fade_duration = round(clamp(fade_duration, 0.2, 2.0), 2)
+
+        # Vùng hiển thị chữ (điểm đầu X1,Y1 / điểm cuối X2,Y2) — kẹp trong khung 1920x1080,
+        # đảm bảo X1<X2 và Y1<Y2 (hoán đổi nếu người dùng nhập ngược), tối thiểu cách nhau 10px
+        # để tránh vùng rỗng làm chia cho 0 khi tính toán vị trí/scroll phía marquee.lua.
+        text_x1 = safe_int(parsed.get('text_x1', ['0'])[0], 0, lo=0, hi=1920)
+        text_y1 = safe_int(parsed.get('text_y1', ['0'])[0], 0, lo=0, hi=1080)
+        text_x2 = safe_int(parsed.get('text_x2', ['1920'])[0], 1920, lo=0, hi=1920)
+        text_y2 = safe_int(parsed.get('text_y2', ['1080'])[0], 1080, lo=0, hi=1080)
+        if text_x1 > text_x2: text_x1, text_x2 = text_x2, text_x1
+        if text_y1 > text_y2: text_y1, text_y2 = text_y2, text_y1
+        if text_x2 - text_x1 < 10: text_x2 = min(1920, text_x1 + 10)
+        if text_y2 - text_y1 < 10: text_y2 = min(1080, text_y1 + 10)
+        text_scale_x = safe_int(parsed.get('text_scale_x', ['100'])[0], 100, lo=10, hi=300)
+        text_scale_y = safe_int(parsed.get('text_scale_y', ['100'])[0], 100, lo=10, hi=300)
+
+        pos_mode = parsed.get('pos_mode', ['anchor'])[0]
+        if pos_mode not in ("anchor", "custom"): pos_mode = "anchor"
+        text_pos_x = safe_int(parsed.get('text_pos_x', ['960'])[0], 960, lo=0, hi=1920)
+        text_pos_y = safe_int(parsed.get('text_pos_y', ['1000'])[0], 1000, lo=0, hi=1080)
+        text_enabled = parsed.get('text_enabled', ['off'])[0]
+        if text_enabled not in ("on", "off"): text_enabled = "off"
+
+        # FIX BUG (nguyên nhân chữ VJ không hiển thị): \fad(300,300) cần mốc thời gian
+        # bắt đầu/kết thúc thật của 1 dòng phụ đề cố định — nhưng OSD của mpv.set_osd_ass
+        # bị vẽ lại như "dòng mới" mỗi khung hình (60 lần/giây), không có mốc thời gian đó,
+        # nên libass tính fade sai và luôn cho ra alpha=trong suốt hoàn toàn = MẤT CHỮ VĨNH VIỄN.
+        # Không "nướng" \fad vào ASS tĩnh nữa — fade-in giờ được marquee.lua tự tính theo
+        # thời gian thực (\alpha) mỗi khi text/hiệu ứng thay đổi, an toàn với cách vẽ lại liên tục.
+        ass_str = build_ass_string(f, c, s, b, text_raw)
+
+        mapping_mode = parsed.get('mode', ['full'])[0]
+        if mapping_mode not in ("full", "crop", "portrait_crop"): mapping_mode = "full"
+        map_w, map_h, map_x, map_y = normalize_mapping_geometry(
+            parsed.get('w', ['1920'])[0],
+            parsed.get('h', ['1080'])[0],
+            parsed.get('x', ['0'])[0],
+            parsed.get('y', ['0'])[0],
+        )
+
+        data = {
+            "mode": mapping_mode,
+            "w": map_w,
+            "h": map_h,
+            "x": map_x,
+            "y": map_y,
+            "scale_mode": safe_int(parsed.get('scale_mode', ['0'])[0], 0, lo=0, hi=2),
+            "effect": effect,
+            "speed": speed,
+            "text_raw": text_raw,
+            "font": f,
+            "color": c,
+            "text_color_mode": text_color_mode,
+            "color_cycle_seconds": color_cycle_seconds,
+            "size": s,
+            "border": b,
+            "pos_v": pos_v,
+            "pos_h": pos_h,
+            "pos_margin": pos_margin,
+            "fade": fade,
+            "fade_duration": fade_duration,
+            "text_x1": text_x1, "text_y1": text_y1, "text_x2": text_x2, "text_y2": text_y2,
+            "pos_mode": pos_mode, "text_pos_x": text_pos_x, "text_pos_y": text_pos_y,
+            "text_enabled": text_enabled,
+            "text_scale_x": text_scale_x, "text_scale_y": text_scale_y,
+            "ass": ass_str
+        }
+
+        # Lưu vào hệ thống — ghi atomic để marquee.lua (đang poll file mỗi giây)
+        # không bao giờ đọc trúng file JSON dở dang.
+        try:
+            atomic_write_json(JSON_FILE, data)
+        except Exception as e:
+            logging.exception(f"Loi ghi JSON: {e}")
+            self.send_response(303)
+            self.send_header('Location', f'/?config_save=error#tab{return_tab}')
+            self.end_headers()
+            return
+
+        # Lưu bản master dự phòng vĩnh viễn vào USB; local config vẫn là bản chính.
+        save_status = "ok"
+        try:
+            usb_path = find_usb_path()
+            if usb_path:
+                usb_cfg = os.path.join(usb_path, "haituevent_config.json")
+                atomic_write_json(usb_cfg, data)
+            else:
+                save_status = "usb_warning"
+        except Exception:
+            logging.exception("Loi sao luu cau hinh ra USB")
+            save_status = "usb_warning"
+
+        self.send_response(303)
+        self.send_header('Location', f'/?config_save={save_status}#tab{return_tab}')
+        self.end_headers()
+
+    def handle_font_upload(self):
+        # Giới hạn 20MB / lần upload để tránh 1 file khổng lồ làm treo hoặc đầy USB.
+        content_length = safe_int(self.headers.get('Content-Length'), 0, lo=0, hi=20_000_000)
+        body = self.rfile.read(content_length)
+        content_type = self.headers.get('Content-Type', '')
+        filename, file_bytes = parse_multipart_file(content_type, body, 'font_file')
+
+        usb_path = find_usb_path()  # dùng bản nhẹ (không force remount) — USB đã được biết từ trước
+        if not usb_path:
+            status = "loi_khong_co_usb"
+        elif not filename or not file_bytes:
+            status = "loi_chua_chon_file"
+        elif not filename.lower().endswith((".ttf", ".otf")):
+            status = "loi_sai_dinh_dang"
+        else:
+            safe_name = os.path.basename(filename)  # chặn path traversal (../../...)
+            fonts_dir = os.path.join(usb_path, "Fonts")
+            try:
+                os.makedirs(fonts_dir, exist_ok=True)
+                dest = os.path.join(fonts_dir, safe_name)
+                with open(dest, "wb") as fh:
+                    fh.write(file_bytes)
+                # Cài luôn vào mpv ngay lập tức, không cần đợi bấm nút "USB" hay reboot.
+                try:
+                    mpv_fonts_dir = os.path.join(os.path.expanduser("~"), ".config", "mpv", "fonts")
+                    os.makedirs(mpv_fonts_dir, exist_ok=True)
+                    shutil.copy2(dest, os.path.join(mpv_fonts_dir, safe_name))
+                except OSError as e:
+                    logging.error(f"Upload font: ghi USB OK nhung cai vao mpv that bai (co the do he thong dang khoa/read-only): {e}")
+                status = "ok"
+            except OSError as e:
+                logging.error(f"Loi ghi font vao USB: {e}")
+                status = "loi_ghi_usb"
+
+        self.send_response(303)
+        self.send_header('Location', f'/?font_upload={status}')
+        self.end_headers()
+
+    def handle_list_files(self):
+        try:
+            data = list_files_with_info()
+            body = json.dumps(data).encode("utf-8")
+            self.send_response(200)
+            self.send_header('Content-type', 'application/json; charset=utf-8')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except Exception as e:
+            logging.error(f"Loi liet ke file video: {e}")
+            self.send_response(500)
+            self.end_headers()
+
+    def handle_performance(self):
+        body = json.dumps({
+            "fps": get_mpv_fps(),
+            "cpu_percent": get_system_cpu_percent(),
+        }).encode("utf-8")
+        self.send_response(200)
+        self.send_header('Content-type', 'application/json; charset=utf-8')
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def handle_upload_video(self):
+        try:
+            self._handle_upload_video_impl()
+        except Exception as e:
+            # AN TOÀN TUYỆT ĐỐI: dù có lỗi bất ngờ nào không lường trước được xảy ra ở bất kỳ
+            # đâu trong toàn bộ quá trình xử lý, vẫn PHẢI trả lời HTTP hợp lệ — nếu không,
+            # kết nối bị bỏ dở giữa chừng sẽ khiến trình duyệt báo ERR_CONNECTION_RESET thay
+            # vì hiện thông báo lỗi rõ ràng.
+            logging.error(f"Loi upload video (khong luong truoc): {e}")
+            try:
+                self._respond_upload_status("loi_upload")
+            except Exception:
+                pass
+
+    def _respond_upload_status(self, status):
+        """Trả kết quả upload — nếu request đến từ JS (XMLHttpRequest, dùng để hiện % tiến
+        trình) thì trả JSON để JS đọc và cập nhật thanh tiến trình tại chỗ, không cần tải
+        lại cả trang; nếu không (form gửi kiểu cũ, ví dụ khi JS bị tắt) thì vẫn redirect
+        như trước — giữ đường lùi hoạt động được trong mọi trường hợp."""
+        is_ajax = self.headers.get('X-Requested-With', '') == 'XMLHttpRequest'
+        if is_ajax:
+            body = json.dumps({"status": status}).encode('utf-8')
+            self.send_response(200)
+            self.send_header('Content-type', 'application/json; charset=utf-8')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            self.send_response(303)
+            self.send_header('Location', f'/?video_upload={status}#tab4')
+            self.end_headers()
+
+    def _handle_upload_video_impl(self):
+        content_type = self.headers.get('Content-Type', '')
+        # FIX BUG (ERR_CONNECTION_RESET khi upload file lớn): 1 số trình duyệt gửi form-data
+        # file lớn bằng Transfer-Encoding: chunked thay vì tính Content-Length trước. Python
+        # http.server KHÔNG tự giải mã chunked cho request đến — nếu chỉ đọc theo
+        # Content-Length (khi đó = 0/thiếu), server dừng đọc ngay giữa lúc trình duyệt còn
+        # đang gửi dữ liệu -> trình duyệt tự RESET kết nối. Phát hiện và dùng ChunkedBodyReader
+        # riêng cho trường hợp này.
+        is_chunked = 'chunked' in self.headers.get('Transfer-Encoding', '').lower()
+        if is_chunked:
+            reader = ChunkedBodyReader(self.rfile)
+            # Không biết trước tổng độ dài -> dùng ngưỡng lớn làm "trần", vòng lặp đọc sẽ tự
+            # dừng khi ChunkedBodyReader báo hết dữ liệu thật (trả về b"").
+            content_length = 2_000_000_001
+        else:
+            reader = self.rfile
+            # Giới hạn 2GB/lần — đủ rộng cho video sự kiện, đồng thời chặn 1 request bất thường
+            # làm tràn ổ đĩa. Vì stream trực tiếp ra đĩa (không qua RAM) nên giới hạn này an toàn
+            # để đặt cao mà không lo tốn bộ nhớ.
+            content_length = safe_int(self.headers.get('Content-Length'), 0, lo=0, hi=2_000_000_000)
+
+        boundary = None
+        for part in content_type.split(";"):
+            part = part.strip()
+            if part.startswith("boundary="):
+                boundary = part[len("boundary="):].strip('"')
+
+        usb_path = find_usb_path()  # bản nhẹ, không force remount — USB đã biết từ trước
+
+        if not usb_path or not boundary:
+            if not is_chunked:
+                self._drain_body(content_length)
+            status = "loi_khong_co_usb" if not usb_path else "loi_upload"
+            self._respond_upload_status(status)
+            return
+
+        resolved_dest = {}
+
+        def dest_path_fn(filename, captured):
+            cat = captured.get("category", "")
+            if cat not in CATEGORIES:
+                resolved_dest["error"] = "loi_sai_danh_muc"
+                return None
+            if not is_supported_media_filename(filename):
+                resolved_dest["error"] = "loi_sai_dinh_dang"
+                return None
+            safe_name = os.path.basename(filename)  # chặn path traversal (../../...)
+            cat_dir = os.path.join(usb_path, cat)
+            os.makedirs(cat_dir, exist_ok=True)
+            # Ghi ra file .part trước, đổi tên (rename) sau khi ghi xong hoàn toàn — tránh
+            # trình phát quét thấy file video/ảnh khi đang upload dở.
+            final_path = os.path.join(cat_dir, safe_name)
+            tmp_path = final_path + ".part"
+            resolved_dest["final_path"] = final_path
+            resolved_dest["cat"] = cat
+            return tmp_path
+
+        try:
+            filename, bytes_written, error, captured, total_read = stream_multipart_upload(
+                reader, content_length, boundary, dest_path_fn,
+                field_name="video_file", capture_fields={"category"}, max_bytes=2_000_000_000
+            )
+        except Exception as e:
+            logging.error(f"Loi upload video/anh (exception): {e}")
+            filename, error, total_read = None, str(e), 0
+
+        # Nếu dùng Content-Length cố định (không chunked) và hàm trên dừng đọc sớm hơn dự kiến
+        # (ví dụ phát hiện lỗi category ngay sau headers, trước khi đọc hết file), phải xả hết
+        # phần dữ liệu còn sót lại trước khi trả lời — nếu không, trình duyệt vẫn còn đang gửi
+        # dở dữ liệu trong khi server đã đóng kết nối, cũng gây ERR_CONNECTION_RESET.
+        # Với chunked thì stream_multipart_upload đã tự đọc tới khi ChunkedBodyReader báo hết,
+        # không cần xả thêm.
+        if not is_chunked and total_read < content_length:
+            try:
+                self._drain_body(content_length - total_read)
+            except Exception:
+                pass
+
+        if resolved_dest.get("error"):
+            status = resolved_dest["error"]
+            tmp_path = None
+        elif error or not filename:
+            logging.error(f"Loi upload video: {error}")
+            status = "loi_chua_chon_file" if not filename else "loi_qua_lon" if "lon" in (error or "").lower() else "loi_upload"
+            tmp_path = None
+        else:
+            final_path = resolved_dest.get("final_path")
+            tmp_path = final_path + ".part" if final_path else None
+            status = "ok"
+
+        # Dọn file tạm nếu có lỗi giữa chừng, hoặc đổi tên thành file thật nếu thành công.
+        if tmp_path and os.path.exists(tmp_path):
+            if status == "ok":
+                try:
+                    os.replace(tmp_path, resolved_dest["final_path"])
+                except OSError as e:
+                    logging.error(f"Loi doi ten file video sau upload: {e}")
+                    status = "loi_upload"
+            else:
+                try: os.remove(tmp_path)
+                except OSError: pass
+
+        self._respond_upload_status(status)
+
+
+    def handle_delete_video(self):
+        content_length = safe_int(self.headers.get('Content-Length'), 0, lo=0, hi=10_000)
+        raw_body = self.rfile.read(content_length).decode('utf-8', errors='replace')
+        parsed = urllib.parse.parse_qs(raw_body)
+        category = parsed.get('category', [''])[0]
+        filename = parsed.get('filename', [''])[0]
+
+        result = {"ok": False, "error": ""}
+        if category not in CATEGORIES:
+            result["error"] = "Danh muc khong hop le"
+        elif not filename:
+            result["error"] = "Thieu ten file"
+        else:
+            usb_path = find_usb_path()
+            if not usb_path:
+                result["error"] = "Khong tim thay USB"
+            else:
+                safe_name = os.path.basename(filename)  # chặn path traversal
+                target = os.path.join(usb_path, category, safe_name)
+                # Đảm bảo target thực sự nằm trong đúng thư mục danh mục, không bị lừa ra ngoài.
+                cat_dir_real = os.path.realpath(os.path.join(usb_path, category))
+                target_real = os.path.realpath(target)
+                if not target_real.startswith(cat_dir_real + os.sep):
+                    result["error"] = "Duong dan khong hop le"
+                elif not os.path.exists(target):
+                    result["error"] = "File khong ton tai"
+                else:
+                    try:
+                        os.remove(target)
+                        result["ok"] = True
+                    except OSError as e:
+                        logging.error(f"Loi xoa video: {e}")
+                        result["error"] = "Xoa file that bai"
+
+        body = json.dumps(result).encode("utf-8")
+        self.send_response(200)
+        self.send_header('Content-type', 'application/json; charset=utf-8')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _drain_body(self, content_length):
+        """Đọc và bỏ toàn bộ phần body còn lại của request khi quyết định không xử lý nó
+        (ví dụ thiếu USB) — bắt buộc phải đọc hết, không thì kết nối HTTP bị treo/lỗi
+        cho lần request tiếp theo trên cùng kết nối."""
+        remaining = content_length
+        while remaining > 0:
+            chunk = self.rfile.read(min(65536, remaining))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+
+    def handle_restart_player(self):
+        # Khởi động lại CHỈ tiến trình app/mpv qua systemd, KHÔNG reboot cả máy —
+        # nhanh hơn nhiều so với nút Reboot ở màn hình cảm ứng, dùng khi cần nạp lại
+        # code/script mới (mpv chỉ đọc marquee.lua 1 lần lúc khởi động tiến trình).
+        try:
+            cmd = ["systemctl", "restart", PLAYER_SERVICE_NAME]
+            if os.geteuid() != 0:
+                cmd = ["sudo"] + cmd
+            subprocess.Popen(cmd)
+            status = "ok"
+        except Exception as e:
+            logging.error(f"Loi khoi dong lai trinh phat: {e}")
+            status = "loi"
+
+        self.send_response(303)
+        self.send_header('Location', f'/?player_restart={status}#tab3')
+        self.end_headers()
+
+    def handle_enable_wifi_ap(self):
+        ok, msg = activate_wifi_ap()
+        if not ok:
+            logging.error(f"Loi bat tram phat Wi-Fi: {msg}")
+        self.send_response(303)
+        self.send_header('Location', f'/?wifi_ap={"ok" if ok else "loi"}#tab3')
+        self.end_headers()
+
+    def handle_adjust_volume(self):
+        content_length = safe_int(self.headers.get('Content-Length'), 0, lo=0, hi=1000)
+        raw_body = self.rfile.read(content_length).decode('utf-8', errors='replace')
+        parsed = urllib.parse.parse_qs(raw_body)
+        delta = safe_int(parsed.get('delta', ['0'])[0], 0, lo=-100, hi=100)
+        current = get_volume()
+        if current is None:
+            current = 100  # không lấy được (mpv chưa chạy?) -> giả định mức mặc định để vẫn set được
+        set_volume(current + delta)
+        self.send_response(303)
+        self.send_header('Location', '/#tab3')
+        self.end_headers()
+
+    def handle_reset_text_settings(self):
+        # Reset nhanh toàn bộ phần chữ VJ về mặc định gốc — dùng khi lỡ chỉnh rối tay và
+        # muốn quay lại trạng thái "chắc chắn hoạt động" thay vì dò từng field. KHÔNG đụng
+        # tới mode/w/h/x/y/scale_mode (cấu hình Mapping video đã căn cho từng màn LED).
+        try:
+            cfg = load_config()
+            cfg.update(DEFAULT_TEXT_FIELDS)
+            cfg["ass"] = build_ass_string(
+                DEFAULT_TEXT_FIELDS["font"], DEFAULT_TEXT_FIELDS["color"],
+                DEFAULT_TEXT_FIELDS["size"], DEFAULT_TEXT_FIELDS["border"],
+                DEFAULT_TEXT_FIELDS["text_raw"]
+            )
+            atomic_write_json(JSON_FILE, cfg)
+            usb_path = find_usb_path()
+            if usb_path:
+                atomic_write_json(os.path.join(usb_path, "haituevent_config.json"), cfg)
+            status = "ok"
+        except Exception as e:
+            logging.error(f"Loi reset cai dat chu: {e}")
+            status = "loi"
+        self.send_response(303)
+        self.send_header('Location', f'/?text_reset={status}#tab2')
+        self.end_headers()
+
+def start_web_server():
+    HTTPServer.allow_reuse_address = True
+    server = HTTPServer(('0.0.0.0', 8080), WebHandler)
+    server.serve_forever()
+
+class HMIApp:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("Trình phát video HaiTuEvent.com")
+        self.root.geometry("480x320")
+        self.root.configure(bg="#0f172a")
+        self.root.attributes('-fullscreen', True)
+        self.root.config(cursor="none")
+
+        self.player = MPVBackend()
+        self.current_usb_path = None
+        self.current_folder = "DJ"
+        self.current_videos_list = []
+        
+        self.is_paused = False
+        self.is_single_loop = False
+        # FIX: trước đây scale_mode luôn reset về 0 (GỐC) mỗi khi tắt/bật máy, phải chỉnh lại
+        # tay. Giờ đọc lại giá trị đã lưu trong led_mapping.json để giữ nguyên qua các lần khởi động.
+        self.scale_mode = clamp(safe_int(load_config().get('scale_mode', 0), 0), 0, 2)
+        self.is_seeking = False
+        
+        threading.Thread(target=start_web_server, daemon=True).start()
+        self.setup_ui()
+        self.root.after(500, self.update_info_loop)
+        self.root.after(1000, self.auto_start)
+
+    def setup_ui(self):
+        frame_top = tk.Frame(self.root, bg="#1e293b")
+        frame_top.pack(fill=tk.X, side=tk.TOP)
+        
+        self.btn_scale = tk.Button(frame_top, text=SCALE_MODES[self.scale_mode][2], font=("Arial", 8, "bold"), bg=SCALE_MODES[self.scale_mode][3], fg="white", command=self.toggle_scale, bd=0, padx=5, pady=2)
+        self.btn_scale.pack(side=tk.LEFT, padx=5, pady=2)
+
+        self.lbl_status = tk.Label(frame_top, text="HaiTuEvent.com SẴN SÀNG", font=("Arial", 10, "bold"), bg="#1e293b", fg="#00ff00")
+        self.lbl_status.pack(side=tk.LEFT, expand=True, pady=2)
+        
+        btn_settings = tk.Button(frame_top, text="⚙️ CÀI ĐẶT", font=("Arial", 8, "bold"), bg="#475569", fg="white", bd=0, command=self.open_settings, padx=5, pady=2)
+        btn_settings.pack(side=tk.RIGHT, padx=5, pady=2)
+
+        frame_btn = tk.Frame(self.root, bg="#0f172a")
+        frame_btn.pack(fill=tk.X, padx=4, pady=5)
+        btn_specs = [("DJ", "#dc2626", "DJ"), ("BOLERO", "#0284c7", "Bolero"), ("ẢNH CƯỚI", "#db2777", "AnhCuoi"), ("HIỆU ỨNG", "#7c3aed", "HieuUng")]
+        for text, color, cat in btn_specs:
+            tk.Button(frame_btn, text=text, font=("Arial", 11, "bold"), bg=color, fg="white", height=2, command=lambda c=cat: self.play_category(c)).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=2)
+
+        frame_ctrl = tk.Frame(self.root, bg="#0f172a")
+        frame_ctrl.pack(fill=tk.X, padx=2, pady=2)
+        tk.Button(frame_ctrl, text="▲", bg="#0284c7", fg="white", activebackground="#38bdf8", font=("Arial", 20, "bold"), height=2, command=self.prev_track).pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2, pady=2)
+        self.btn_loop = tk.Button(frame_ctrl, text="LẶP: DS", font=("Arial", 8, "bold"), bg="#2563eb", fg="white", command=self.toggle_loop_mode)
+        self.btn_loop.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=1)
+        self.btn_pause = tk.Button(frame_ctrl, text="PAUSE", font=("Arial", 8, "bold"), bg="#eab308", command=self.toggle_pause)
+        self.btn_pause.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=1)
+        tk.Button(frame_ctrl, text="STOP", bg="#ef4444", fg="white", font=("Arial", 8, "bold"), command=self.stop).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=1)
+        tk.Button(frame_ctrl, text="▼", bg="#0284c7", fg="white", activebackground="#38bdf8", font=("Arial", 20, "bold"), height=2, command=self.next_track).pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2, pady=2)
+        tk.Button(frame_ctrl, text="USB", font=("Arial", 9, "bold"), bg="#16a34a", fg="white", command=self.reload_usb).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=1)
+
+        frame_info = tk.Frame(self.root, bg="#1e293b", padx=6, pady=2)
+        frame_info.pack(fill=tk.X, padx=4, pady=2)
+        
+        frame_labels = tk.Frame(frame_info, bg="#1e293b")
+        frame_labels.pack(fill=tk.X)
+        self.lbl_now_playing = tk.Label(frame_labels, text="Đang phát: Chưa chọn", font=("Arial", 9, "bold"), bg="#1e293b", fg="#f59e0b", anchor="w")
+        self.lbl_now_playing.pack(side=tk.LEFT, expand=True, fill=tk.X)
+        self.lbl_time = tk.Label(frame_labels, text="00:00 / 00:00", font=("Arial", 10, "bold"), bg="#1e293b", fg="#00ff00")
+        self.lbl_time.pack(side=tk.RIGHT)
+        
+        self.progress_var = tk.DoubleVar()
+        self.scale_progress = tk.Scale(frame_info, variable=self.progress_var, orient=tk.HORIZONTAL, showvalue=0, bg="#1e293b", fg="#0ea5e9", troughcolor="#334155", highlightthickness=0, bd=0, sliderlength=15, width=12)
+        self.scale_progress.pack(fill=tk.X, pady=(2, 0))
+        self.scale_progress.bind("<Button-1>", lambda e: setattr(self, 'is_seeking', True))
+        self.scale_progress.bind("<ButtonRelease-1>", self.on_scale_release)
+
+        frame_list = tk.Frame(self.root, bg="#0f172a")
+        frame_list.pack(expand=True, fill=tk.BOTH, padx=4, pady=2)
+        scrollbar = tk.Scrollbar(
+            frame_list, width=36, borderwidth=2, troughcolor="#1e293b",
+            bg="#475569", activebackground="#38bdf8",
+        )
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        self.listbox = tk.Listbox(frame_list, font=("Arial", 12), bg="#1e293b", fg="white", selectbackground="#0284c7", yscrollcommand=scrollbar.set)
+        self.listbox.pack(side=tk.LEFT, expand=True, fill=tk.BOTH)
+        scrollbar.config(command=self.listbox.yview)
+        self.listbox.bind('<<ListboxSelect>>', self.on_listbox_select)
+
+    def toggle_scale(self):
+        self.scale_mode = (self.scale_mode + 1) % 3
+        keepaspect, panscan, btn_text, btn_color = SCALE_MODES[self.scale_mode]
+        self.btn_scale.config(text=btn_text, bg=btn_color)
+        if self.player.process is not None:
+            self.player.send_cmd(["set_property", "keepaspect", keepaspect])
+            self.player.send_cmd(["set_property", "panscan", panscan])
+        # FIX: lưu lại vào led_mapping.json (+ USB nếu có) để không phải chỉnh lại tay
+        # mỗi lần tắt/bật máy, và để trang web cũng thấy đúng lựa chọn hiện tại.
+        try:
+            save_config_field("scale_mode", self.scale_mode)
+        except Exception as e:
+            logging.error(f"Loi luu scale_mode: {e}")
+
+    def toggle_loop_mode(self):
+        self.is_single_loop = not self.is_single_loop
+        self.btn_loop.config(text="LẶP: 1 B" if self.is_single_loop else "LẶP: DS", bg="#a855f7" if self.is_single_loop else "#2563eb")
+        self.player.set_loop_mode(self.is_single_loop)
+
+    def reload_usb(self):
+        self.lbl_status.config(text="ĐANG QUÉT USB...", fg="#eab308")
+        self.root.update()
+        sync_usb_config()
+        self.current_usb_path = find_usb_path(force_remount=True)  # bấm nút = quét thật sự, remount lại
+        if self.current_usb_path:
+            self.lbl_status.config(text="NẠP USB THÀNH CÔNG!", fg="#00ff00")
+            self.play_category(self.current_folder)
+        else:
+            self.lbl_status.config(text="LỖI: KHÔNG TÌM THẤY USB!", fg="red")
+            self.player.show_background()
+
+    def on_scale_release(self, event):
+        if self.player.process is not None: self.player.send_cmd(["set_property", "time-pos", self.progress_var.get()])
+        self.root.after(200, lambda: setattr(self, 'is_seeking', False))
+
+    def on_listbox_select(self, event):
+        sel = self.listbox.curselection()
+        if not sel: return
+        if self.is_paused: self.toggle_pause()
+        self.player.play_specific_index(sel[0])
+
+    def enable_wifi_hotspot(self):
+        ok, msg = activate_wifi_ap()
+        if ok:
+            messagebox.showinfo(
+                "Wi-Fi",
+                f"Đã bật trạm phát Wi-Fi '{WIFI_AP_SSID}'.\n"
+                f"Mật khẩu: {WIFI_AP_PASSWORD}\n"
+                "Sau khi kết nối, truy cập địa chỉ IP hiển thị trong mục Hệ thống."
+            )
+        else:
+            messagebox.showerror(
+                "Wi-Fi",
+                f"Không bật được trạm phát Wi-Fi.\n"
+                "Kiểm tra NetworkManager, card Wi-Fi và quyền chạy nmcli.\n\n"
+                f"Chi tiết: {msg}"
+            )
+
+    def adjust_volume(self, delta, label=None):
+        current = self.player.send_cmd(["get_property", "volume"])
+        try:
+            current = float(current)
+        except (TypeError, ValueError):
+            current = 100
+        new_vol = int(clamp(current + delta, 0, 100))
+        self.player.send_cmd(["set_property", "volume", new_vol])
+        if label is not None:
+            label.config(text=f"🔊 Âm lượng: {new_vol}%")
+
+    def show_performance(self, parent, button, result_label):
+        button.config(state=tk.DISABLED, text="Đang đo...")
+        result_label.config(text="")
+
+        def measure():
+            fps = get_mpv_fps()
+            cpu_percent = get_system_cpu_percent()
+
+            def show_result():
+                if not parent.winfo_exists():
+                    return
+                fps_text = f"{fps:.1f} FPS" if fps is not None else "FPS: —"
+                cpu_text = f"CPU: {cpu_percent:.1f}%" if cpu_percent is not None else "CPU: N/A"
+                result_label.config(text=f"{fps_text} · {cpu_text}")
+                button.config(state=tk.NORMAL, text="FPS/CPU")
+
+            try:
+                self.root.after(0, show_result)
+            except tk.TclError:
+                pass
+
+        threading.Thread(target=measure, daemon=True).start()
+
+    def open_settings(self):
+        pop = tk.Toplevel(self.root)
+        pop.geometry("400x320+40+0")
+        pop.title("Settings")
+        pop.configure(bg="#1e293b")
+        pop.transient(self.root)
+        pop.grab_set()
+        
+        tk.Label(pop, text="HaiTuEvent.com", font=("Arial", 9, "bold"), bg="#1e293b", fg="#94a3b8").pack(anchor="ne", padx=10, pady=3)
+        tk.Label(pop, text="⚙️ CÀI ĐẶT HỆ THỐNG", font=("Arial", 13, "bold"), bg="#1e293b", fg="#38bdf8").pack(pady=3)
+
+        net = get_network_info()
+        wifi_mode = get_wifi_mode()
+        wifi_status_text = {"ap": "Đang phát Wi-Fi dự phòng (AP)", "client": "Đang kết nối mạng bình thường"}.get(wifi_mode, "Không xác định")
+        wifi_status_color = {"ap": "#10b981", "client": "#00ff00"}.get(wifi_mode, "#94a3b8")
+
+        frame_net = tk.Frame(pop, bg="#0f172a")
+        frame_net.pack(fill=tk.X, padx=15, pady=(0, 5))
+        frame_ip = tk.Frame(frame_net, bg="#0f172a")
+        frame_ip.pack(fill=tk.X, padx=8, pady=(4, 0))
+        tk.Label(frame_ip, text=f"IP: {net['ip']}", font=("Arial", 9, "bold"), bg="#0f172a", fg="#00ff00", anchor="w", justify="left").pack(side=tk.LEFT)
+        performance_result = tk.Label(frame_ip, text="", font=("Arial", 7, "bold"), bg="#0f172a", fg="#cbd5e1")
+        performance_result.pack(side=tk.LEFT, padx=5)
+        performance_button = tk.Button(
+            frame_ip, text="FPS/CPU", font=("Arial", 7, "bold"),
+            bg="#2563eb", fg="white", bd=0, padx=6, pady=4,
+            command=lambda: self.show_performance(pop, performance_button, performance_result),
+        )
+        performance_button.pack(side=tk.RIGHT)
+        tk.Label(frame_net, text=f"Máy: {net['hostname']}  •  Wi-Fi: {net['ssid'] or 'Không dùng'}", font=("Arial", 8), bg="#0f172a", fg="#94a3b8", anchor="w", justify="left").pack(fill=tk.X, padx=8)
+        tk.Label(frame_net, text=f"Trạng thái: {wifi_status_text}", font=("Arial", 8, "bold"), bg="#0f172a", fg=wifi_status_color, anchor="w", justify="left").pack(fill=tk.X, padx=8, pady=(0, 4))
+
+        current_vol = get_volume()
+        if current_vol is None: current_vol = 100
+        frame_vol = tk.Frame(pop, bg="#0f172a")
+        frame_vol.pack(fill=tk.X, padx=15, pady=(0, 5))
+        vol_label = tk.Label(frame_vol, text=f"🔊 Âm lượng: {current_vol}%", font=("Arial", 11, "bold"), bg="#0f172a", fg="#00ff00")
+        vol_label.pack(pady=(5, 3))
+        vol_btn_row = tk.Frame(frame_vol, bg="#0f172a")
+        vol_btn_row.pack(fill=tk.X, padx=8, pady=(0, 5))
+        for delta, label in [(-10, "−10"), (-5, "−5"), (5, "+5"), (10, "+10")]:
+            tk.Button(vol_btn_row, text=label, font=("Arial", 9, "bold"), bg="#475569", fg="white",
+                      command=lambda d=delta: self.adjust_volume(d, vol_label)).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=2)
+
+        tk.Button(pop, text="📡 Bật Trạm Phát Wi-Fi", font=("Arial", 10, "bold"), bg="#10b981", fg="white", pady=4, command=self.enable_wifi_hotspot).pack(fill=tk.X, padx=30, pady=3)
+        tk.Button(pop, text="🔄 Cập nhật OTA", font=("Arial", 10, "bold"), bg="#8b5cf6", fg="white", pady=4, command=lambda: messagebox.showinfo("OTA", "Tính năng cập nhật OTA chưa được triển khai.")).pack(fill=tk.X, padx=30, pady=3)
+        
+        frame_power = tk.Frame(pop, bg="#1e293b")
+        frame_power.pack(fill=tk.X, padx=30, pady=3)
+        tk.Button(frame_power, text="Reboot", bg="#eab308", font=("Arial", 10, "bold"), pady=4, command=lambda: os.system("reboot")).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=5)
+        tk.Button(frame_power, text="Shutdown", bg="#ef4444", fg="white", font=("Arial", 10, "bold"), pady=4, command=lambda: os.system("poweroff")).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=5)
+        
+        tk.Button(pop, text="X", bg="#ef4444", fg="white", font=("Arial", 10, "bold"), bd=0, command=pop.destroy).place(x=0, y=0, width=40, height=30)
+
+    def auto_start(self):
+        sync_usb_config()
+        self.current_usb_path = find_usb_path(force_remount=True)  # lúc khởi động, video chưa phát -> remount an toàn
+        if self.current_usb_path: self.play_category("AnhCuoi")
+
+    def play_category(self, cat):
+        if not self.current_usb_path: self.current_usb_path = find_usb_path()
+        media_files = get_media_files_from_folder(self.current_usb_path, cat, include_images=True)
+        if not media_files:
+            self.lbl_status.config(text=f"LỖI: KHÔNG CÓ TỆP PHÁT ĐƯỢC TRONG MỤC '{cat}'", fg="red")
+            self.listbox.delete(0, tk.END)
+            self.player.show_background()
+            return
+        self.current_folder = cat
+        self.current_videos_list = media_files
+        self.is_paused = False
+        self.btn_pause.config(text="PAUSE", bg="#eab308", fg="black")
+        self.listbox.delete(0, tk.END)
+        for v in media_files: self.listbox.insert(tk.END, os.path.basename(v))
+        self.listbox.selection_set(0)
+        self.player.play(media_files, single_loop=self.is_single_loop, scale_mode=self.scale_mode)
+        self.lbl_status.config(text=f"ĐANG PHÁT: {cat}", fg="#00ff00")
+
+    def prev_track(self):
+        if not self.current_videos_list: return
+        sel = self.listbox.curselection()
+        new_idx = ((sel[0] if sel else 0) - 1) % len(self.current_videos_list)
+        self.listbox.selection_clear(0, tk.END); self.listbox.selection_set(new_idx)
+        self.player.play_specific_index(new_idx)
+
+    def next_track(self):
+        if not self.current_videos_list: return
+        sel = self.listbox.curselection()
+        new_idx = ((sel[0] if sel else -1) + 1) % len(self.current_videos_list)
+        self.listbox.selection_clear(0, tk.END); self.listbox.selection_set(new_idx)
+        self.player.play_specific_index(new_idx)
+
+    def stop(self):
+        self.player.stop(); self.listbox.delete(0, tk.END)
+        self.lbl_status.config(text="ĐÃ DỪNG PHÁT VIDEO", fg="#94a3b8")
+        self.lbl_now_playing.config(text="Đang phát: Không có")
+        self.scale_progress.config(to=1)
+        self.progress_var.set(0)
+
+    def toggle_pause(self):
+        self.is_paused = not self.is_paused
+        self.player.send_cmd(["set_property", "pause", self.is_paused])
+        self.btn_pause.config(text="PLAY" if self.is_paused else "PAUSE", bg="#22c55e" if self.is_paused else "#eab308", fg="white" if self.is_paused else "black")
+
+    def format_time(self, seconds):
+        if seconds is None: return "00:00"
+        try:
+            m, s = divmod(int(float(seconds)), 60)
+            h, m = divmod(m, 60)
+            return f"{h:02d}:{m:02d}:{s:02d}" if h > 0 else f"{m:02d}:{s:02d}"
+        except: return "00:00"
+
+    def update_info_loop(self):
+        self.player.maintain()
+        if self.player.process is not None and not self.is_paused:
+            pos = self.player.send_cmd(["get_property", "time-pos"])
+            dur = self.player.send_cmd(["get_property", "duration"])
+            media_title = self.player.send_cmd(["get_property", "media-title"])
+            playlist_pos = self.player.send_cmd(["get_property", "playlist-pos"])
+
+            if pos is not None and dur is not None:
+                try:
+                    pos_float, dur_float = float(pos), float(dur)
+                    if self.is_seeking:
+                        self.lbl_time.config(text=f"{self.format_time(self.progress_var.get())} / {self.format_time(dur_float)}")
+                    else:
+                        self.lbl_time.config(text=f"{self.format_time(pos_float)} / {self.format_time(dur_float)}")
+                        if self.scale_progress.cget("to") != dur_float: self.scale_progress.config(to=dur_float)
+                        self.progress_var.set(pos_float)
+                except ValueError: pass
+            if media_title: self.lbl_now_playing.config(text=f"Đang phát: {media_title}")
+            if playlist_pos is not None:
+                try:
+                    idx = int(playlist_pos)
+                    sel = self.listbox.curselection()
+                    if not sel or sel[0] != idx:
+                        self.listbox.selection_clear(0, tk.END)
+                        self.listbox.selection_set(idx)
+                        self.listbox.see(idx)
+                except ValueError: pass
+        self.root.after(500, self.update_info_loop)
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = HMIApp(root)
+    root.mainloop()
