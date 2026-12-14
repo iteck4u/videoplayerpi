@@ -372,7 +372,17 @@ local function contrast_outline_tag(bgr)
     return luminance > 140 and "\\bord5\\3c&H000000&" or "\\bord5\\3c&HFFFFFF&"
 end
 
-local function border_tag(border, bgr)
+-- Cỡ viền chỉnh tay (border_size 0..20, -1 = theo kiểu): thẻ \bordN đặt SAU thẻ của kiểu viền
+-- để ghi đè độ dày, giữ nguyên màu viền/bóng của kiểu.
+local function border_size_tag()
+    local n = tonumber(data.border_size)
+    if n and n >= 0 and data.border ~= "none" then
+        return string.format("\\bord%d", math.floor(math.min(20, n)))
+    end
+    return ""
+end
+
+local function border_tag_base(border, bgr)
     if border == "glow" then return "\\bord6\\blur10\\3c" .. bgr
     elseif border == "pulse_outline" then return "\\bord4\\3c&H000000&"
     elseif border == "double_edge" then return "\\bord4\\3c&H101820&\\shad2\\4c" .. bgr
@@ -381,8 +391,15 @@ local function border_tag(border, bgr)
     elseif border == "outline_white" then return "\\bord4\\3c&HFFFFFF&"
     elseif border == "chunky_glow" then return "\\bord7\\blur6\\3c&H000000&\\shad3\\4c" .. bgr
     elseif border == "metal_chrome" then return "\\bord3\\3c&H808080&\\shad4\\4c&H202020&\\blur1"
+    elseif border == "outline_color" then return "\\bord5\\3c" .. hex_to_ass_bgr(data.border_color or "#ff0000")
+    elseif border == "soft_shadow" then return "\\bord2\\3c&H000000&\\shad5\\4c&H000000&\\4a&H60&\\blur3"
+    elseif border == "outline_shadow" then return "\\bord4\\3c&H000000&\\shad8\\4c&H000000&\\4a&H40&"
     elseif border == "none" then return "\\bord0\\shad0"
     else return "\\bord5\\3c&H000000&" end
+end
+
+local function border_tag(border, bgr)
+    return border_tag_base(border, bgr) .. border_size_tag()
 end
 
 -- HSV -> chuỗi màu BGR dạng ASS (&HBBGGRR&), dùng cho hiệu ứng đổi màu cầu vồng.
@@ -415,15 +432,21 @@ local function apply_border_style(ass_line, outline_bgr, text_bgr)
     end
     local tags = text_bgr and ("\\c" .. text_bgr) or ""
     if data.border == "rainbow_outline" then
-        tags = tags .. "\\bord4\\3c" .. outline_bgr
+        tags = tags .. "\\bord4\\3c" .. outline_bgr .. border_size_tag()
     elseif data.border == "pulse_outline" then
         local pulse = (math.sin(mp.get_time() * 2.4) + 1) / 2
-        local width = 3 + math.floor(pulse * 3 + 0.5)
+        local base = tonumber(data.border_size)
+        local width
+        if base and base >= 0 then
+            width = math.max(0, base - 1) + math.floor(pulse * 3 + 0.5)
+        else
+            width = 3 + math.floor(pulse * 3 + 0.5)
+        end
         tags = tags .. string.format("\\bord%d\\3c&H000000&", width)
     elseif data.border == "double_edge" then
-        tags = tags .. "\\bord4\\3c&H101820&\\shad2\\4c" .. (text_bgr or hex_to_ass_bgr(data.color))
+        tags = tags .. "\\bord4\\3c&H101820&\\shad2\\4c" .. (text_bgr or hex_to_ass_bgr(data.color)) .. border_size_tag()
     elseif data.border == "contrast_outline" then
-        tags = tags .. contrast_outline_tag(text_bgr or hex_to_ass_bgr(data.color))
+        tags = tags .. contrast_outline_tag(text_bgr or hex_to_ass_bgr(data.color)) .. border_size_tag()
     end
     if tags == "" then
         return ass_line
@@ -539,6 +562,20 @@ local function build_char_event(header, vis, char_fn)
         end
     end
     return header .. table.concat(parts)
+end
+
+-- Ước lượng bề ngang chữ (px trên khung 1920) để hiệu ứng quét/mở chạy khớp chữ thật, không
+-- phải quét cả màn hình. Không đo font thật (tốn CPU) — chữ hoa đậm rộng khoảng 0,62 cỡ chữ.
+local function text_span(base_x)
+    local w = 0
+    for _, line in ipairs(text_lines()) do
+        local n = #utf8_chars(line.t or "")
+        w = math.max(w, n * (tonumber(line.fs) or 80) * 0.62)
+    end
+    w = w * (tonumber(data.text_scale_x) or 100) / 100 * text_fit_factor_x()
+    if data.pos_h == "left" then return base_x, base_x + w end
+    if data.pos_h == "right" then return base_x - w, base_x end
+    return base_x - w / 2, base_x + w / 2
 end
 
 local function count_chars()
@@ -662,7 +699,8 @@ function draw_marquee_impl()
     -- 25–30 hình/giây nên mắt không thấy khác, Pi đỡ CPU cho phần cắt/co giãn video.
     -- Cuộn chữ giữ nhịp đầy đủ để chạy mượt.
     local eff = data.effect
-    if eff == "char_pop" or eff == "zoom" or eff == "bounce" or eff == "shake" then
+    if eff == "char_pop" or eff == "zoom" or eff == "bounce" or eff == "shake" or eff == "breathe"
+            or eff == "sweep" or eff == "split_reveal" or eff == "flip" or eff == "glitch" then
         if now - last_heavy_draw < 0.028 then return end  -- timer 16ms -> vẽ cách 1 nhịp ≈ 30/giây
         last_heavy_draw = now
     end
@@ -867,6 +905,129 @@ function draw_marquee_impl()
         if text_bgr then line = line:gsub("\\c" .. hex_to_ass_bgr(data.color), "\\c" .. text_bgr) end
         ass:pos(base_x, base_y)
         ass:append(string.format("{\\an%d%s}", an, scale_tag()) .. line)
+
+    elseif data.effect == "breathe" then
+        -- Thở sáng: cả dòng mờ đi rồi sáng lại thật chậm. Độ mờ làm tròn theo bậc nên chuỗi
+        -- chỉ đổi vài chục lần/giây, Pi không phải dựng lại chữ liên tục.
+        local period = math.max(1.2, 6.5 - data.speed * 0.5)
+        local p = (1 - math.cos((now - last_change_time) * 2 * math.pi / period)) / 2
+        local a = math.floor(p * 0xB0 / 8 + 0.5) * 8
+        ass:pos(base_x, base_y)
+        ass:append(string.format("{\\an%d%s\\alpha&H%02X&}", an, scale_tag(), mix_alpha(a, vis))
+            .. apply_border_style(data.ass, outline_bgr, text_bgr))
+
+    elseif data.effect == "neon_flicker" then
+        -- Neon chập chờn: phần lớn thời gian sáng đứng, thỉnh thoảng tắt/mờ chớp nhoáng như bóng
+        -- neon sắp hỏng. Lúc vừa đổi chữ thì "khởi động" chập chờn mạnh trong 0,8 giây.
+        local slot = math.floor(now * 14)
+        local r = hash01(slot, 7.31)
+        local k = data.speed / 5
+        local a = 0
+        if now - last_change_time < 0.8 then
+            if r < 0.45 then a = 0xE8 elseif r < 0.6 then a = 0x90 end
+        elseif r < 0.05 * k then a = 0xE8
+        elseif r < 0.10 * k then a = 0x90
+        elseif r < 0.14 * k then a = 0x50 end
+        ass:pos(base_x, base_y)
+        ass:append(string.format("{\\an%d%s\\alpha&H%02X&}", an, scale_tag(), mix_alpha(a, vis))
+            .. apply_border_style(data.ass, outline_bgr, text_bgr))
+
+    elseif data.effect == "sweep" then
+        -- Quét sáng: một dải sáng trắng lướt ngang qua chữ rồi nghỉ. Dải sáng là bản sao chữ màu
+        -- trắng bị cắt (\clip) theo khung hẹp — chỉ 2 lớp chữ, không vẽ từng ký tự.
+        local line = apply_border_style(data.ass, outline_bgr, text_bgr)
+        ass:pos(base_x, base_y)
+        ass:append(string.format("{\\an%d%s}", an, scale_tag()) .. inject_fade(line))
+        local tx1, tx2 = text_span(base_x)
+        local tw = tx2 - tx1
+        local band = math.max(40, tw * 0.18)
+        local dur = math.max(0.5, 2.0 - data.speed * 0.14)
+        local ph = (now - last_change_time) % (dur + 1.4)
+        if ph < dur then
+            local cx = tx1 - band + (tw + 2 * band) * (ph / dur)
+            local hl = line:gsub("\\c&H%x%x%x%x%x%x&", "\\c&HFFFFFF&")
+            ass:new_event()
+            ass:pos(base_x, base_y)
+            ass:append(string.format("{\\an%d%s\\clip(%d,0,%d,%d)}", an, scale_tag(),
+                math.floor(cx - band / 2), math.floor(cx + band / 2), screen_h) .. hl)
+        end
+
+    elseif data.effect == "split_reveal" then
+        -- Mở từ giữa: chữ lộ dần từ giữa ra 2 bên (neo trái/phải thì lộ từ mép đó), giữ rồi lặp.
+        -- Chế độ bấm VÀO/RA: chỉ mở 1 lần lúc bấm VÀO.
+        local dur = math.max(0.35, 1.6 - data.speed * 0.12)
+        local phase
+        if data.show_mode == "manual" then
+            phase = now - live_change_time
+        else
+            phase = (now - last_change_time) % (dur + 2.6)
+        end
+        local p = math.min(1, math.max(0, phase / dur))
+        local e = p * p * (3 - 2 * p)  -- nhanh dần rồi chậm dần
+        local clip = ""
+        if p < 1 then
+            local tx1, tx2 = text_span(base_x)
+            local pad = 30
+            local x1, x2
+            if data.pos_h == "left" then
+                x1, x2 = 0, tx1 + (tx2 - tx1 + pad) * e
+            elseif data.pos_h == "right" then
+                x1, x2 = tx2 - (tx2 - tx1 + pad) * e, screen_w
+            else
+                local half = ((tx2 - tx1) / 2 + pad) * e
+                x1, x2 = base_x - half, base_x + half
+            end
+            clip = string.format("\\clip(%d,0,%d,%d)", math.floor(x1), math.ceil(x2), screen_h)
+        end
+        ass:pos(base_x, base_y)
+        ass:append(string.format("{\\an%d%s%s}", an, scale_tag(), clip) .. apply_border_style(data.ass, outline_bgr, text_bgr))
+
+    elseif data.effect == "flip" then
+        -- Lật chữ: đứng yên một lúc rồi lật như tấm thẻ (co bề ngang về 0 rồi mở lại, 2 lần).
+        -- Dùng co giãn ngang phẳng thay cho xoay 3D: không méo phối cảnh, Pi vẽ nhẹ hơn.
+        local flip_dur = math.max(0.35, 1.1 - data.speed * 0.07)
+        local ph = (now - last_change_time) % (flip_dur + 2.4)
+        local sx = 100
+        if ph < flip_dur then
+            local c = math.abs(math.cos(ph / flip_dur * 2 * math.pi))
+            sx = math.max(2, math.floor(c * 50 + 0.5) * 2)
+        end
+        ass:pos(base_x, base_y)
+        ass:append(string.format("{\\an%d%s}", an, scale_tag(sx, 100)) .. inject_fade(apply_border_style(data.ass, outline_bgr, text_bgr)))
+
+    elseif data.effect == "glitch" then
+        -- Nhiễu glitch: đứng yên, cứ vài giây giật nhiễu ~0,2 giây (tách màu đỏ/xanh lệch nhau +
+        -- một lát cắt ngang bị xô lệch). Ngoài lúc giật, chuỗi không đổi nên không tốn CPU.
+        local line = apply_border_style(data.ass, outline_bgr, text_bgr)
+        local every = math.max(0.7, 3.4 - data.speed * 0.27)
+        local tb = (now - last_change_time) % every
+        if tb >= 0.22 then
+            ass:pos(base_x, base_y)
+            ass:append(string.format("{\\an%d%s}", an, scale_tag()) .. inject_fade(line))
+        else
+            local slot = math.floor(now * 20)
+            local size = tonumber(data.size) or 80
+            local off = math.floor(size * (0.04 + hash01(slot, 2.7) * 0.06) + 0.5)
+            local dx = math.floor((hash01(slot, 5.3) - 0.5) * size * 0.5 + 0.5)
+            local function tint(col)
+                return line:gsub("\\c&H%x%x%x%x%x%x&", "\\c" .. col):gsub("\\3c&H%x%x%x%x%x%x&", "\\3c" .. col)
+            end
+            local ca = mix_alpha(0x60, vis)
+            ass:pos(base_x - off, base_y)
+            ass:append(string.format("{\\an%d%s\\alpha&H%02X&}", an, scale_tag(), ca) .. tint("&H0000FF&"))
+            ass:new_event()
+            ass:pos(base_x + off, base_y)
+            ass:append(string.format("{\\an%d%s\\alpha&H%02X&}", an, scale_tag(), ca) .. tint("&HFFFF00&"))
+            -- bản chính bị khoét 1 dải ngang, dải đó vẽ lại lệch sang bên
+            local sy = math.floor(box_y1 + hash01(slot, 8.9) * (box_y2 - box_y1))
+            local sh = math.floor(size * 0.35)
+            ass:new_event()
+            ass:pos(base_x, base_y)
+            ass:append(string.format("{\\an%d%s\\iclip(0,%d,%d,%d)}", an, scale_tag(), sy, screen_w, sy + sh) .. line)
+            ass:new_event()
+            ass:pos(base_x + dx, base_y)
+            ass:append(string.format("{\\an%d%s\\clip(0,%d,%d,%d)}", an, scale_tag(), sy, screen_w, sy + sh) .. line)
+        end
 
     else -- static
         ass:pos(base_x, base_y)

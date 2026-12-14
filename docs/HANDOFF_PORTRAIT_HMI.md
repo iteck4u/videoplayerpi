@@ -128,6 +128,21 @@ khoảng 1/3 giữa là hình -> LED không full. PIP bị y hệt (khung bị b
   không chạy chồng nhau. Nút chữ VJ dùng chung `HMIApp.text_action`.
 - Web server đổi sang `ThreadingHTTPServer` để trang điều khiển vẫn chạy khi đang tải video lên.
 
+### Thêm 6 hiệu ứng chữ + cỡ viền chỉnh tay
+- Hiệu ứng mới (marquee.lua, nhẹ cho Pi 4, không vẽ từng ký tự): `breathe` thở sáng (đổi
+  \alpha theo bậc), `neon_flicker` neon chập chờn, `sweep` quét sáng (bản sao trắng cắt bằng
+  \clip, 2 lớp chữ), `split_reveal` mở từ giữa (\clip; chế độ VÀO/RA thì mở 1 lần lúc VÀO),
+  `flip` lật chữ (co bề ngang \fscx, không dùng xoay 3D vì méo phối cảnh), `glitch` nhiễu
+  (chỉ 4 lớp trong ~0,2 giây mỗi lần giật). Các hiệu ứng đổi theo khung được giới hạn ~30 lần/giây
+  như chase. `text_span()` ước lượng bề ngang chữ (0,62 × cỡ) để quét/mở khớp chữ.
+- Kiểu viền mới: `outline_color` (màu viền `border_color`), `outline_shadow`, `soft_shadow`.
+  `BORDER_STYLES` / `BORDER_NAMES` trong gui.py.
+- `border_size` (-1 = theo kiểu, 0..20 px) ghi đè \bordN của kiểu viền, ở cả Python
+  (`border_tag_for`) lẫn Lua (`border_size_tag`, kể cả viền thở / cầu vồng / kép / tương phản).
+- Web tab Chữ VJ: Cỡ viền − / + và Màu viền. Web tab Điều khiển + bảng CHỮ VJ trên HMI: hàng
+  Kiểu viền ◀ ▶ và Cỡ viền − +; lệnh `text_bd-/+`, `text_bs-/+`. Bảng HMI đang mở tự vẽ lại khi
+  bấm từ web.
+
 ## 3. Cách kiểm tra trên Pi + LED
 
 1. `git fetch && git checkout fix/portrait-led-full`, khởi động lại service
@@ -152,6 +167,8 @@ khoảng 1/3 giữa là hình -> LED không full. PIP bị y hệt (khung bị b
     (khoá chỉ đọc) và thử bấm các góc: vẫn đúng. Thử không bấm GIỮ: 15 giây sau trả về như cũ.
 14. Web tab Điều khiển trên điện thoại: đổi thư mục, chạm bài trong danh sách, tạm dừng, VÀO / RA,
     tên tiếp theo, âm lượng; màn cảm ứng và LED đổi theo trong khoảng 1 giây.
+15. Chữ VJ: thử 6 hiệu ứng mới và cỡ viền − + (HMI và web), mỗi cái bấm FPS/CPU khi đang phát
+    video 1080p; glitch và quét sáng là 2 cái tốn nhất.
 
 ## 4. Chưa xác minh
 

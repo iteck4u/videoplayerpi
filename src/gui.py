@@ -230,10 +230,20 @@ def set_volume(v):
     send_mpv_cmd(["set_property", "volume", v])
     return v
 
-def build_ass_string(font, color, size, border, text_raw):
-    """Dựng chuỗi ASS override cho 1 dòng chữ VJ từ font/màu/cỡ/viền/nội dung — tách thành
-    hàm dùng chung để do_POST (lưu từ form) và handle_reset_text_settings (nút Reset) luôn
-    ra cùng 1 kết quả, không lặp code 2 chỗ dễ lệch nhau khi sửa sau này."""
+BORDER_STYLES = ("thick_black", "outline_color", "outline_white", "outline_shadow", "soft_shadow",
+                 "rainbow_outline", "pulse_outline", "double_edge", "contrast_outline", "glow",
+                 "shadow_3d", "chunky_glow", "metal_chrome", "none")
+BORDER_NAMES = {
+    "thick_black": "ĐEN DÀY", "outline_color": "MÀU TỰ CHỌN", "outline_white": "TRẮNG DÀY",
+    "outline_shadow": "VIỀN + BÓNG DÀI", "soft_shadow": "BÓNG MỀM", "rainbow_outline": "CẦU VỒNG",
+    "pulse_outline": "THỞ CHẬM", "double_edge": "VIỀN KÉP", "contrast_outline": "TƯƠNG PHẢN",
+    "glow": "PHÁT SÁNG", "shadow_3d": "BÓNG 3D", "chunky_glow": "CHUNKY", "metal_chrome": "CHROME",
+    "none": "KHÔNG VIỀN",
+}
+BORDER_SIZE_MAX = 20  # cỡ viền tay 0..20 px; -1 = theo kiểu viền đã chọn
+
+def border_tag_for(border, color, border_size=-1, border_color="#ff0000"):
+    """Thẻ ASS của kiểu viền. border_size >= 0 thì ghi đè độ dày nét viền (\\bordN)."""
     bgr = f"&H{color[5:7]}{color[3:5]}{color[1:3]}&"
     borderTag = "\\bord5\\3c&H000000&"
     if border == "glow": borderTag = f"\\bord6\\blur10\\3c{bgr}"
@@ -247,7 +257,24 @@ def build_ass_string(font, color, size, border, text_raw):
     elif border == "outline_white": borderTag = "\\bord4\\3c&HFFFFFF&"
     elif border == "chunky_glow": borderTag = f"\\bord7\\blur6\\3c&H000000&\\shad3\\4c{bgr}"
     elif border == "metal_chrome": borderTag = "\\bord3\\3c&H808080&\\shad4\\4c&H202020&\\blur1"
+    elif border == "outline_color": borderTag = f"\\bord5\\3c{hex_to_ass_color(border_color, '#ff0000')}"
+    elif border == "soft_shadow": borderTag = "\\bord2\\3c&H000000&\\shad5\\4c&H000000&\\4a&H60&\\blur3"
+    elif border == "outline_shadow": borderTag = "\\bord4\\3c&H000000&\\shad8\\4c&H000000&\\4a&H40&"
     elif border == "none": borderTag = "\\bord0\\shad0"
+    bs = safe_int(border_size, -1, lo=-1, hi=BORDER_SIZE_MAX)
+    if bs >= 0 and border != "none":
+        if re.search(r"\\bord\d+", borderTag):
+            borderTag = re.sub(r"\\bord\d+", lambda _m: f"\\bord{bs}", borderTag)
+        else:
+            borderTag = f"\\bord{bs}\\3c&H000000&" + borderTag
+    return borderTag
+
+def build_ass_string(font, color, size, border, text_raw, border_size=-1, border_color="#ff0000"):
+    """Dựng chuỗi ASS override cho 1 dòng chữ VJ từ font/màu/cỡ/viền/nội dung — tách thành
+    hàm dùng chung để do_POST (lưu từ form) và handle_reset_text_settings (nút Reset) luôn
+    ra cùng 1 kết quả, không lặp code 2 chỗ dễ lệch nhau khi sửa sau này."""
+    bgr = f"&H{color[5:7]}{color[3:5]}{color[1:3]}&"
+    borderTag = border_tag_for(border, color, border_size, border_color)
     safe_text = (text_raw.replace("\\", "\\\\").replace("{", "｛").replace("}", "｝")
                  .replace("\r\n", "\\N").replace("\n", "\\N").replace(" ", "\\h"))
     return f"{{\\fn{font}\\c{bgr}{borderTag}\\fs{size}}}{safe_text}{{\\r}}"
@@ -258,12 +285,15 @@ def build_ass_string(font, color, size, border, text_raw):
 # marquee.lua chỉ việc vẽ — Pi không phải tính lại bố cục mỗi khung hình.
 # ---------------------------------------------------------------------------------------------
 TEXT_EFFECTS = ("static", "scroll_left", "scroll_right", "char_pop", "blink", "zoom",
-                "bounce", "shake", "rainbow_cycle", "typewriter", "slide_in", "chase", "decode")
+                "bounce", "shake", "rainbow_cycle", "typewriter", "slide_in", "chase", "decode",
+                "breathe", "neon_flicker", "sweep", "split_reveal", "flip", "glitch")
 TEXT_EFFECT_NAMES = {
     "static": "TĨNH", "scroll_left": "CUỘN TRÁI", "scroll_right": "CUỘN PHẢI", "char_pop": "LƯỢN SÓNG",
     "blink": "NHẤP NHÁY", "zoom": "PHÓNG TO NHỎ", "bounce": "NẢY BÓNG", "shake": "RUNG LẮC",
     "rainbow_cycle": "CẦU VỒNG", "typewriter": "GÕ CHỮ", "slide_in": "TRƯỢT VÀO",
     "chase": "CHASE SÁNG", "decode": "GIẢI MÃ CHỮ",
+    "breathe": "THỞ SÁNG", "neon_flicker": "NEON CHẬP CHỜN", "sweep": "QUÉT SÁNG",
+    "split_reveal": "MỞ TỪ GIỮA", "flip": "LẬT CHỮ", "glitch": "NHIỄU GLITCH",
 }
 MAX_LIST_ITEMS = 60
 
@@ -315,10 +345,14 @@ def compose_text_fields(cfg):
     color = cfg.get("color", "#00ffff")
     if not HEX_COLOR_RE.match(str(color)): color = "#00ffff"
     lines = compose_text_lines(cfg)
+    border = cfg.get("border", "thick_black")
+    if border not in BORDER_STYLES: border = "thick_black"
+    bsize = safe_int(cfg.get("border_size", -1), -1, lo=-1, hi=BORDER_SIZE_MAX)
+    bcolor = cfg.get("border_color", "#ff0000")
     if len(lines) == 1 and lines[0][1] == 100:
-        ass = build_ass_string(font, color, size, cfg.get("border", "thick_black"), lines[0][0])
+        ass = build_ass_string(font, color, size, border, lines[0][0], bsize, bcolor)
     else:
-        head = build_ass_string(font, color, size, cfg.get("border", "thick_black"), "")
+        head = build_ass_string(font, color, size, border, "", bsize, bcolor)
         head = head[:head.index("}") + 1]
         parts = []
         for txt, pct, col in lines:
@@ -586,6 +620,7 @@ def apply_saved_touch_calibration(cfg):
 DEFAULT_TEXT_FIELDS = {
     "effect": "static", "speed": 5, "text_raw": "Màn Hình Led Hải Tú",
     "font": "Arial Black", "color": "#00ffff", "size": 80, "border": "thick_black",
+    "border_size": -1, "border_color": "#ff0000",
     "text_color_mode": "fixed", "color_cycle_seconds": 24,
     "pos_mode": "anchor", "pos_v": "bottom", "pos_h": "center", "pos_margin": 80,
     "text_pos_x": 960, "text_pos_y": 1000,
@@ -1243,6 +1278,14 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         const v = parseFloat(String(document.getElementById(id).value).replace(',', '.'));
         return (isFinite(v) && v > 0) ? Math.min(100, Math.max(0.1, v)) : fallback;
     }
+    function stepBorder(delta) {
+        const el = document.getElementById('border_size');
+        let v = parseInt(el.value, 10);
+        if (isNaN(v)) v = -1;
+        v = Math.max(-1, Math.min(___BSIZE_MAX___, v + delta));
+        el.value = v;
+        document.getElementById('border_size_view').value = v < 0 ? 'Theo kiểu' : String(v);
+    }
     function stepRatio(id, delta) {
         const el = document.getElementById(id);
         const v = readRatioPart(id, id === 'portrait_rw' ? 9 : 16);
@@ -1317,7 +1360,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         document.getElementById('post_text_scale_x').value = document.getElementById('text_scale_x').value;
         document.getElementById('post_text_auto_fit').value = document.getElementById('text_auto_fit').value;
         ['chase_width', 'show_mode', 'layout', 'title_text', 'sub_text', 'title_size_pct', 'title_color',
-         'list_enabled', 'text_list'].forEach(k => document.getElementById('post_' + k).value = document.getElementById(k).value);
+         'list_enabled', 'text_list', 'border_size', 'border_color'].forEach(k => document.getElementById('post_' + k).value = document.getElementById(k).value);
         document.getElementById('post_text_scale_y').value = document.getElementById('text_scale_y').value;
         document.getElementById('post_pos_mode').value = document.getElementById('pos_mode').value;
         document.getElementById('post_text_pos_x').value = document.getElementById('text_pos_x').value;
@@ -1611,6 +1654,16 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                         <div><small>HIỆU ỨNG</small><b id="rc_ef">—</b></div>
                         <button onclick="rcSend('text_ef+')">▶</button>
                     </div>
+                    <div class="rc-step">
+                        <button onclick="rcSend('text_bd-')">◀</button>
+                        <div><small>KIỂU VIỀN</small><b id="rc_bd">—</b></div>
+                        <button onclick="rcSend('text_bd+')">▶</button>
+                    </div>
+                    <div class="rc-step">
+                        <button onclick="rcSend('text_bs-')">−</button>
+                        <div><small>CỠ VIỀN</small><b id="rc_bs">—</b></div>
+                        <button onclick="rcSend('text_bs+')">+</button>
+                    </div>
                 </div>
             </div>
 
@@ -1707,6 +1760,12 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                                 <option value="slide_in" ___EFF_SLIDE___>🎯 Trượt vào rồi dừng</option>
                                 <option value="chase" ___EFF_CHASE___>💡 Chase sáng từng chữ</option>
                                 <option value="decode" ___EFF_DECODE___>🔐 Giải mã chữ</option>
+                                <option value="breathe" ___EFF_BREATHE___>🫧 Thở sáng (mờ tỏ chậm)</option>
+                                <option value="neon_flicker" ___EFF_NEON___>💡 Neon chập chờn</option>
+                                <option value="sweep" ___EFF_SWEEP___>✨ Quét sáng ngang chữ</option>
+                                <option value="split_reveal" ___EFF_SPLIT___>↔️ Mở từ giữa ra</option>
+                                <option value="flip" ___EFF_FLIP___>🔄 Lật chữ</option>
+                                <option value="glitch" ___EFF_GLITCH___>📺 Nhiễu glitch</option>
                             </select>
                         </div>
                         <div><label>Tốc độ (1–10)</label><input type="number" id="global_speed" min="1" max="10" value="___VAL_SPEED___"></div>
@@ -1751,6 +1810,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                     <label>Kiểu viền</label>
                     <select class="border">
                         <option value="thick_black" ___BORD_BLACK___>Viền đen dày (chống lẹm màn)</option>
+                        <option value="outline_color" ___BORD_COLOR___>🎨 Viền màu tự chọn</option>
+                        <option value="outline_shadow" ___BORD_OSHADOW___>🔳 Viền đen + bóng dài</option>
+                        <option value="soft_shadow" ___BORD_SOFT___>🌫️ Bóng mềm (viền mảnh)</option>
                         <option value="rainbow_outline" ___BORD_RAINBOW___>🌈 Viền cầu vồng nhẹ</option>
                         <option value="pulse_outline" ___BORD_PULSE___>🌬️ Viền thở chậm</option>
                         <option value="double_edge" ___BORD_DOUBLE___>🌓 Viền kép (nét + bóng)</option>
@@ -1762,6 +1824,15 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                         <option value="metal_chrome" ___BORD_METAL___>🔩 Kim loại chrome</option>
                         <option value="none" ___BORD_NONE___>Không viền</option>
                     </select>
+                    <div class="row">
+                        <div>
+                            <label>Cỡ viền (px)</label>
+                            <div class="stepper"><button type="button" onclick="stepBorder(-1)">−</button><input type="text" id="border_size_view" readonly value="___VAL_BSIZE_VIEW___"><button type="button" onclick="stepBorder(1)">+</button></div>
+                            <input type="hidden" id="border_size" value="___VAL_BSIZE___">
+                            <p class="hint">Bấm − về hết là "Theo kiểu" (độ dày mặc định của kiểu viền).</p>
+                        </div>
+                        <div style="flex:0 0 120px;min-width:120px;"><label>Màu viền</label><input type="color" id="border_color" value="___VAL_BCOLOR___"><p class="hint">Dùng cho kiểu "Viền màu tự chọn"</p></div>
+                    </div>
                 </div>
             </div>
 
@@ -1972,6 +2043,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                     <ul>
                         <li><b>Tab Điều khiển</b>: xem bài đang phát, chuyển bài, tạm dừng, đổi thư mục, VÀO / RA chữ, chọn tên, âm lượng ngay trên điện thoại, không cần Lưu.</li>
                         <li><b>Căn cảm ứng</b>: Cài đặt trên màn cảm ứng > Căn cảm ứng, chạm 4 dấu +, lưu vào USB.</li>
+                        <li><b>Thêm 6 hiệu ứng chữ</b>: thở sáng, neon chập chờn, quét sáng, mở từ giữa, lật chữ, nhiễu glitch.</li>
+                        <li><b>Cỡ viền</b>: chỉnh − / + từ 0 đến 20 px, thêm viền màu tự chọn, viền + bóng dài, bóng mềm.</li>
                         <li>Chế độ "Theo tỉ lệ màn LED": chỉnh tỉ lệ màn (vd 2×3, 3×2,5) trên web và màn cảm ứng, luôn phủ kín output 1920×1080; tự xoay video quay dọc bằng điện thoại.</li>
                         <li>Chữ VJ: chase sáng từng chữ, giải mã chữ, bấm VÀO/RA trên màn cảm ứng, bố cục tiêu đề + tên + dòng phụ, danh sách tên bấm TIẾP/LÙI.</li>
                         <li>Tự bù độ rộng chữ theo tỉ lệ màn LED; QR vào Wi-Fi và QR mở trang chỉnh trên màn cảm ứng.</li>
@@ -2054,6 +2127,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <input type="hidden" name="text_pos_x" id="post_text_pos_x">
         <input type="hidden" name="text_pos_y" id="post_text_pos_y">
         <input type="hidden" name="text_enabled" id="post_text_enabled">
+        <input type="hidden" name="border_size" id="post_border_size">
+        <input type="hidden" name="border_color" id="post_border_color">
         <input type="hidden" name="chase_width" id="post_chase_width">
         <input type="hidden" name="show_mode" id="post_show_mode">
         <input type="hidden" name="layout" id="post_layout">
@@ -2177,6 +2252,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         rcEl('rc_n_cap').textContent = hasList ? ('TÊN ' + (t.list_index + 1) + '/' + t.list.length) : 'DANH SÁCH TÊN';
         rcEl('rc_n_name').textContent = hasList ? t.list[t.list_index] : 'Đang tắt (bật ở tab Chữ VJ)';
         rcEl('rc_ef').textContent = t.effect_name;
+        rcEl('rc_bd').textContent = t.border_name || '—';
+        rcEl('rc_bs').textContent = t.border_size || '—';
 
         if (st.files) { rcFiles = st.files; rcFilesKey = st.files_key || ''; rcBuildList(); }
         rcEl('rc_list_title').textContent = cat ? ('Danh sách phát · ' + cat.name) : 'Danh sách phát';
@@ -2287,6 +2364,9 @@ class WebHandler(BaseHTTPRequestHandler):
         html = html.replace("___EFF_SLIDE___", "selected" if config.get('effect') == 'slide_in' else "")
         html = html.replace("___EFF_CHASE___", "selected" if config.get('effect') == 'chase' else "")
         html = html.replace("___EFF_DECODE___", "selected" if config.get('effect') == 'decode' else "")
+        for _key, _eff in (("BREATHE", "breathe"), ("NEON", "neon_flicker"), ("SWEEP", "sweep"),
+                           ("SPLIT", "split_reveal"), ("FLIP", "flip"), ("GLITCH", "glitch")):
+            html = html.replace(f"___EFF_{_key}___", "selected" if config.get('effect') == _eff else "")
         html = html.replace("___VAL_CHASE_W___", str(safe_int(config.get('chase_width', 2), 2, lo=1, hi=8)))
         html = html.replace("___SHOW_ALWAYS___", "" if config.get('show_mode') == 'manual' else "selected")
         html = html.replace("___SHOW_MANUAL___", "selected" if config.get('show_mode') == 'manual' else "")
@@ -2318,6 +2398,15 @@ class WebHandler(BaseHTTPRequestHandler):
         
         b_val = config.get('border', 'thick_black')
         html = html.replace("___BORD_BLACK___", "selected" if b_val == 'thick_black' else "")
+        html = html.replace("___BORD_COLOR___", "selected" if b_val == 'outline_color' else "")
+        html = html.replace("___BORD_OSHADOW___", "selected" if b_val == 'outline_shadow' else "")
+        html = html.replace("___BORD_SOFT___", "selected" if b_val == 'soft_shadow' else "")
+        bsize_val = safe_int(config.get('border_size', -1), -1, lo=-1, hi=BORDER_SIZE_MAX)
+        html = html.replace("___VAL_BSIZE_VIEW___", "Theo kiểu" if bsize_val < 0 else str(bsize_val))
+        html = html.replace("___VAL_BSIZE___", str(bsize_val))
+        html = html.replace("___BSIZE_MAX___", str(BORDER_SIZE_MAX))
+        bcolor_val = config.get('border_color', '#ff0000')
+        html = html.replace("___VAL_BCOLOR___", bcolor_val if HEX_COLOR_RE.match(str(bcolor_val)) else '#ff0000')
         html = html.replace("___BORD_RAINBOW___", "selected" if b_val == 'rainbow_outline' else "")
         html = html.replace("___BORD_PULSE___", "selected" if b_val == 'pulse_outline' else "")
         html = html.replace("___BORD_DOUBLE___", "selected" if b_val == 'double_edge' else "")
@@ -2500,7 +2589,10 @@ class WebHandler(BaseHTTPRequestHandler):
         f = parsed.get('font', ['Arial Black'])[0].replace("\\", "").replace("{", "").replace("}", "")
         s = safe_int(parsed.get('size', ['80'])[0], 80, lo=10, hi=300)
         b = parsed.get('border', ['thick_black'])[0]
-        if b not in ("thick_black", "rainbow_outline", "pulse_outline", "double_edge", "contrast_outline", "glow", "shadow_3d", "outline_white", "chunky_glow", "metal_chrome", "none"): b = "thick_black"
+        if b not in BORDER_STYLES: b = "thick_black"
+        border_size = safe_int(parsed.get('border_size', ['-1'])[0], -1, lo=-1, hi=BORDER_SIZE_MAX)
+        border_color = parsed.get('border_color', ['#ff0000'])[0]
+        if not HEX_COLOR_RE.match(border_color): border_color = "#ff0000"
         effect = parsed.get('effect', ['static'])[0]
         if effect not in TEXT_EFFECTS: effect = "static"
         speed = safe_int(parsed.get('speed', ['5'])[0], 5, lo=1, hi=10)
@@ -2577,6 +2669,8 @@ class WebHandler(BaseHTTPRequestHandler):
             "color_cycle_seconds": color_cycle_seconds,
             "size": s,
             "border": b,
+            "border_size": border_size,
+            "border_color": border_color,
             "pos_v": pos_v,
             "pos_h": pos_h,
             "pos_margin": pos_margin,
@@ -2996,7 +3090,7 @@ REMOTE_CMDS = queue.Queue(maxsize=50)
 REMOTE_STATE_BOX = [{"ready": False}]
 REMOTE_COMMANDS = {"category", "prev", "next", "pause", "stop", "play", "seek", "loop", "scale", "mode",
                    "volume", "usb", "text_onoff", "text_mode", "text_in", "text_out", "text_prev",
-                   "text_next", "text_ef-", "text_ef+"}
+                   "text_next", "text_ef-", "text_ef+", "text_bd-", "text_bd+", "text_bs-", "text_bs+"}
 
 def start_web_server():
     # Nhiều luồng: trang điều khiển hỏi trạng thái mỗi giây vẫn chạy khi đang tải video lên.
@@ -3378,6 +3472,8 @@ class HMIApp:
         self.show_mode = "manual" if cfg.get("show_mode") == "manual" else "always"
         self.text_live = "out" if cfg.get("text_live") == "out" else "in"
         self.text_effect = cfg.get("effect", "static") if cfg.get("effect") in TEXT_EFFECTS else "static"
+        self.text_border = cfg.get("border") if cfg.get("border") in BORDER_STYLES else "thick_black"
+        self.text_border_size = safe_int(cfg.get("border_size", -1), -1, lo=-1, hi=BORDER_SIZE_MAX)
         self.list_enabled = cfg.get("list_enabled") == "on"
         self.list_items = parse_text_list(cfg.get("text_list", ""))
         self.list_index = safe_int(cfg.get("list_index", 0), 0, lo=0, hi=max(0, len(self.list_items) - 1))
@@ -3399,13 +3495,13 @@ class HMIApp:
         b_mode = self._btn(r1, "", HMI_CARD, lambda: act("mode"), size=11)
         b_mode.pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
 
-        r2 = self._row(pop, 64)
+        r2 = self._row(pop, 54)
         b_in = self._btn(r2, "", HMI_CARD, lambda: act("in"), size=18)
         b_in.pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
         b_out = self._btn(r2, "", HMI_CARD, lambda: act("out"), size=18)
         b_out.pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
 
-        r3 = self._row(pop, 54)
+        r3 = self._row(pop, 50)
         b_prev = self._btn(r3, "◀ LÙI", HMI_BLUE, lambda: act("prev"), size=12, width=6)
         b_prev.pack(side=tk.LEFT, fill=tk.Y, padx=2)
         lbl_name = tk.Label(r3, font=(HMI_FONT, 11, "bold"), bg=HMI_PANEL, fg=HMI_TEXT, wraplength=250, justify=tk.CENTER)
@@ -3423,6 +3519,24 @@ class HMIApp:
         lbl_ef.pack()
         b_ef_next = self._btn(r4, "▶", HMI_CARD, lambda: act("ef+"), size=14, width=3)
         b_ef_next.pack(side=tk.LEFT, fill=tk.Y, padx=2)
+
+        # Viền: kiểu viền ◀ ▶ (bên trái) + cỡ viền − + (bên phải)
+        r5 = self._row(pop, 46)
+        self._btn(r5, "◀", HMI_CARD, lambda: act("bd-"), size=13, width=2).pack(side=tk.LEFT, fill=tk.Y, padx=2)
+        bd_box = tk.Frame(r5, bg=HMI_PANEL)
+        bd_box.pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
+        tk.Label(bd_box, text="KIỂU VIỀN", font=(HMI_FONT, 7, "bold"), bg=HMI_PANEL, fg=HMI_MUTED).pack(pady=(3, 0))
+        lbl_bd = tk.Label(bd_box, font=(HMI_FONT, 10, "bold"), bg=HMI_PANEL, fg="#a5f3fc")
+        lbl_bd.pack()
+        self._btn(r5, "▶", HMI_CARD, lambda: act("bd+"), size=13, width=2).pack(side=tk.LEFT, fill=tk.Y, padx=2)
+        self._btn(r5, "−", HMI_CARD, lambda: act("bs-"), size=15, width=2).pack(side=tk.LEFT, fill=tk.Y, padx=(8, 2))
+        bs_box = tk.Frame(r5, bg=HMI_PANEL, width=92)
+        bs_box.pack(side=tk.LEFT, fill=tk.Y, padx=2)
+        bs_box.pack_propagate(False)
+        tk.Label(bs_box, text="CỠ VIỀN", font=(HMI_FONT, 7, "bold"), bg=HMI_PANEL, fg=HMI_MUTED).pack(pady=(3, 0))
+        lbl_bs = tk.Label(bs_box, font=(HMI_FONT, 9, "bold"), bg=HMI_PANEL, fg="#a5f3fc")
+        lbl_bs.pack()
+        self._btn(r5, "+", HMI_CARD, lambda: act("bs+"), size=15, width=2).pack(side=tk.LEFT, fill=tk.Y, padx=2)
 
         def paint():
             self._set_btn(b_on, text="● CHỮ: BẬT" if self.text_enabled else "○ CHỮ: TẮT",
@@ -3448,6 +3562,8 @@ class HMIApp:
             b_prev.config(state=lst, bg=HMI_BLUE if lst == tk.NORMAL else HMI_PANEL)
             b_next.config(state=lst, bg=HMI_BLUE if lst == tk.NORMAL else HMI_PANEL)
             lbl_ef.config(text=TEXT_EFFECT_NAMES.get(self.text_effect, self.text_effect))
+            lbl_bd.config(text=BORDER_NAMES.get(self.text_border, self.text_border))
+            lbl_bs.config(text=self.border_size_label())
 
         def act(what):
             self.text_action(what)
@@ -3455,6 +3571,7 @@ class HMIApp:
             paint()
 
         paint()
+        self._text_panel_paint = paint  # để lệnh từ web vẽ lại bảng đang mở
         return pop
 
     def text_action(self, what):
@@ -3482,6 +3599,29 @@ class HMIApp:
             i = TEXT_EFFECTS.index(self.text_effect) if self.text_effect in TEXT_EFFECTS else 0
             self.text_effect = TEXT_EFFECTS[(i + (1 if what == "ef+" else -1)) % len(TEXT_EFFECTS)]
             self.save_field_later("effect", self.text_effect, delay_ms=400)
+        elif what in ("bd-", "bd+"):
+            i = BORDER_STYLES.index(self.text_border) if self.text_border in BORDER_STYLES else 0
+            self.text_border = BORDER_STYLES[(i + (1 if what == "bd+" else -1)) % len(BORDER_STYLES)]
+            self.save_border_later()
+        elif what in ("bs-", "bs+"):
+            self.text_border_size = clamp(self.text_border_size + (1 if what == "bs+" else -1), -1, BORDER_SIZE_MAX)
+            self.save_border_later()
+
+    def border_size_label(self):
+        return "THEO KIỂU" if self.text_border_size < 0 else f"{self.text_border_size} px"
+
+    def save_border_later(self, delay_ms=400):
+        """Đổi viền phải dựng lại chuỗi chữ; bấm liên tục chỉ ghi file (và USB) 1 lần."""
+        job = self._save_jobs.pop("__border__", None)
+        if job is not None:
+            try: self.root.after_cancel(job)
+            except tk.TclError: pass
+
+        def do_save():
+            self._save_jobs.pop("__border__", None)
+            self.write_text_fields({"border": self.text_border, "border_size": self.text_border_size},
+                                   recompose=True)
+        self._save_jobs["__border__"] = self.root.after(delay_ms, do_save)
 
     def toggle_loop_mode(self):
         self.is_single_loop = not self.is_single_loop
@@ -3838,6 +3978,10 @@ class HMIApp:
         elif cmd == "usb": self.reload_usb()
         elif cmd.startswith("text_"):
             self.text_action(cmd[5:])
+            paint = getattr(self, "_text_panel_paint", None)
+            if paint is not None:
+                try: paint()
+                except tk.TclError: self._text_panel_paint = None  # bảng đã đóng
         self.refresh_toggle_buttons()
 
     def publish_remote_state(self):
@@ -3862,6 +4006,8 @@ class HMIApp:
             "text": {
                 "enabled": self.text_enabled, "show_mode": self.show_mode, "live": self.text_live,
                 "effect": self.text_effect, "effect_name": TEXT_EFFECT_NAMES.get(self.text_effect, self.text_effect),
+                "border_name": BORDER_NAMES.get(self.text_border, self.text_border),
+                "border_size": self.border_size_label(),
                 "list_enabled": self.list_enabled, "list": self.list_items[:MAX_LIST_ITEMS],
                 "list_index": self.list_index,
             },
