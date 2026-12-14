@@ -2527,7 +2527,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                         <li><b>Tiêu đề + tên</b>: còn 2 hàng, mỗi hàng chọn riêng phông, cỡ, màu, co giãn, vị trí và hiệu ứng; thêm <b>Tự chuyển tên</b> theo số giây (vòng lại tên đầu), nút AUTO trên màn cảm ứng và trang điều khiển.</li>
                         <li><b>4 kiểu chữ typo</b>: giãn chữ khép vào, đóng dấu, từng từ bật ra, chữ mọc lên.</li>
                         <li><b>6 kiểu chữ VJ</b>: đập theo nhịp, tách màu RGB, rơi từng chữ, vệt bóng, sóng màu chạy qua chữ, cửa chớp (dùng được cho từng hàng Tiêu đề + tên).</li>
-                        <li><b>Màn khoá logo</b>: màn cảm ứng để yên 30 giây thì hiện logo, bấm giữ logo 2 giây để mở; Cài đặt có nút Khoá và chọn thời gian tự khoá (tắt, 15 giây đến 5 phút). Logo lấy từ file logo.png ở gốc USB.</li>
+                        <li><b>Màn khoá logo</b>: màn cảm ứng để yên 30 giây thì hiện logo, bấm giữ logo 2 giây để mở; Cài đặt có nút Khoá và chọn thời gian tự khoá (tắt, 15 giây đến 5 phút). Logo Hải Tú Event có sẵn, muốn đổi thì chép file logo.png vào gốc USB.</li>
                         <li>Chế độ "Theo tỉ lệ màn LED": chỉnh tỉ lệ màn (vd 2×3, 3×2,5) trên web và màn cảm ứng, luôn phủ kín output 1920×1080; tự xoay video quay dọc bằng điện thoại.</li>
                         <li>Chữ VJ: chase sáng từng chữ, giải mã chữ, bấm VÀO/RA trên màn cảm ứng, bố cục tiêu đề + tên + dòng phụ, danh sách tên bấm TIẾP/LÙI.</li>
                         <li>Tự bù độ rộng chữ theo tỉ lệ màn LED; QR vào Wi-Fi và QR mở trang chỉnh trên màn cảm ứng.</li>
@@ -4932,7 +4932,7 @@ class HMIApp:
         cv = tk.Canvas(win, width=W, height=H, bg="black", highlightthickness=0)
         cv.pack(fill=tk.BOTH, expand=True)
         cx, cy = W // 2, H // 2 - 14
-        img = load_logo_image(find_logo_file(), int(W * 0.6), int(H * 0.55))
+        img = load_logo_image(find_logo_file(), int(W * 0.6), int(H * 0.8))
         if img is not None:
             win._logo = img  # giữ tham chiếu, không thì Tk xoá ảnh
             cv.create_image(cx, cy, image=img)
@@ -4941,9 +4941,9 @@ class HMIApp:
             cv.create_oval(cx - 62, cy - 62, cx + 62, cy + 62, fill="#0ea5e9", outline="")
             cv.create_text(cx, cy, text="HT", fill="white", font=(HMI_FONT, 40, "bold"))
             hw = hh = 62
-        r = max(hw, hh) + 14
+        r = min(max(hw, hh) + 10, cy - 6, H - 40 - cy)
         ring = cv.create_arc(cx - r, cy - r, cx + r, cy + r, start=90, extent=0, style=tk.ARC,
-                             outline=HMI_ACCENT, width=5, state=tk.HIDDEN)
+                             outline="#d4a64a", width=5, state=tk.HIDDEN)
         hint = cv.create_text(cx, H - 22, text="🔒  Giữ logo 2 giây để mở khoá",
                               fill="#3b4a66", font=(HMI_FONT, 10, "bold"))
         st = {"t0": None, "job": None}
@@ -4963,7 +4963,7 @@ class HMIApp:
         def press(e):
             if on_logo(e.x, e.y):
                 st["t0"] = time.monotonic()
-                cv.itemconfigure(hint, text="Giữ tiếp...", fill=HMI_ACCENT)
+                cv.itemconfigure(hint, text="Giữ tiếp...", fill="#d4a64a")
                 tick()
             else:
                 cv.itemconfigure(hint, text="🔒  Giữ logo 2 giây để mở khoá", fill=HMI_MUTED)
