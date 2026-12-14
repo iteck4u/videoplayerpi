@@ -251,6 +251,102 @@ def build_ass_string(font, color, size, border, text_raw):
                  .replace("\r\n", "\\N").replace("\n", "\\N").replace(" ", "\\h"))
     return f"{{\\fn{font}\\c{bgr}{borderTag}\\fs{size}}}{safe_text}{{\\r}}"
 
+# ---------------------------------------------------------------------------------------------
+# CHỮ VJ NÂNG CAO (v2.1): bố cục "tiêu đề nhỏ + tên to + dòng phụ", danh sách tên bấm Tiếp/Lùi.
+# Python dựng sẵn chuỗi ASS cuối cùng ("ass") + danh sách dòng ("text_lines") rồi ghi vào JSON,
+# marquee.lua chỉ việc vẽ — Pi không phải tính lại bố cục mỗi khung hình.
+# ---------------------------------------------------------------------------------------------
+TEXT_EFFECTS = ("static", "scroll_left", "scroll_right", "char_pop", "blink", "zoom",
+                "bounce", "shake", "rainbow_cycle", "typewriter", "slide_in", "chase", "decode")
+TEXT_EFFECT_NAMES = {
+    "static": "TĨNH", "scroll_left": "CUỘN TRÁI", "scroll_right": "CUỘN PHẢI", "char_pop": "LƯỢN SÓNG",
+    "blink": "NHẤP NHÁY", "zoom": "PHÓNG TO NHỎ", "bounce": "NẢY BÓNG", "shake": "RUNG LẮC",
+    "rainbow_cycle": "CẦU VỒNG", "typewriter": "GÕ CHỮ", "slide_in": "TRƯỢT VÀO",
+    "chase": "CHASE SÁNG", "decode": "GIẢI MÃ CHỮ",
+}
+MAX_LIST_ITEMS = 60
+
+def html_escape(text):
+    import html as _html
+    return _html.escape(str(text), quote=True)
+
+def ass_escape(text):
+    return (str(text).replace("\\", "\\\\").replace("{", "｛").replace("}", "｝")
+            .replace("\r\n", "\\N").replace("\n", "\\N").replace(" ", "\\h"))
+
+def hex_to_ass_color(color, fallback="#ffffff"):
+    if not HEX_COLOR_RE.match(str(color or "")): color = fallback
+    return f"&H{color[5:7]}{color[3:5]}{color[1:3]}&"
+
+def parse_text_list(raw):
+    items = [ln.strip()[:120] for ln in str(raw or "").replace("\r", "").split("\n")]
+    return [x for x in items if x][:MAX_LIST_ITEMS]
+
+def current_name(cfg):
+    """Chữ chính đang hiện: mục đang chọn của danh sách (nếu bật), ngược lại là ô nội dung."""
+    if cfg.get("list_enabled") == "on":
+        items = parse_text_list(cfg.get("text_list", ""))
+        if items:
+            idx = safe_int(cfg.get("list_index", 0), 0, lo=0, hi=len(items) - 1)
+            return items[idx]
+    return str(cfg.get("text_raw", ""))
+
+def compose_text_lines(cfg):
+    """[(chữ, % cỡ, màu hex)] theo bố cục đang chọn."""
+    name = current_name(cfg)
+    color = cfg.get("color", "#00ffff")
+    if cfg.get("layout") == "title_name":
+        pct = safe_int(cfg.get("title_size_pct", 45), 45, lo=20, hi=100)
+        tcolor = cfg.get("title_color", "#ffffff")
+        lines = []
+        if str(cfg.get("title_text", "")).strip(): lines.append((str(cfg["title_text"]).strip(), pct, tcolor))
+        lines.append((name, 100, color))
+        if str(cfg.get("sub_text", "")).strip(): lines.append((str(cfg["sub_text"]).strip(), pct, tcolor))
+        return lines
+    return [(ln, 100, color) for ln in name.replace("\r", "").split("\n")]
+
+def compose_text_fields(cfg):
+    """Tính lại các field dẫn xuất ("ass", "display_text", "text_lines") từ cấu hình chữ.
+    Gọi mỗi khi lưu từ web hoặc đổi tên trên HMI, để mọi hiệu ứng cũ (dùng "ass") lẫn mới
+    (chase/giải mã dùng "text_lines") đều vẽ đúng bố cục + đúng tên đang chọn."""
+    size = safe_int(cfg.get("size", 80), 80, lo=10, hi=300)
+    font = str(cfg.get("font", "Arial Black"))
+    color = cfg.get("color", "#00ffff")
+    if not HEX_COLOR_RE.match(str(color)): color = "#00ffff"
+    lines = compose_text_lines(cfg)
+    if len(lines) == 1 and lines[0][1] == 100:
+        ass = build_ass_string(font, color, size, cfg.get("border", "thick_black"), lines[0][0])
+    else:
+        head = build_ass_string(font, color, size, cfg.get("border", "thick_black"), "")
+        head = head[:head.index("}") + 1]
+        parts = []
+        for txt, pct, col in lines:
+            # Mỗi dòng ghi rõ màu (ASS giữ màu dòng trước sang dòng sau). Màu chung của chữ được
+            # marquee.lua thay bằng màu cầu vồng khi bật "cầu vồng tự động".
+            ctag = f"\\c{hex_to_ass_color(col, color)}"
+            parts.append(f"{{\\fs{max(8, round(size * pct / 100))}{ctag}}}{ass_escape(txt)}")
+        ass = head + "\\N".join(parts) + "{\\r}"
+    cfg["ass"] = ass
+    cfg["display_text"] = "\n".join(t for t, _, _ in lines)
+    cfg["text_lines"] = [{"t": t, "fs": max(8, round(size * p / 100)), "c": hex_to_ass_color(c, color)}
+                         for t, p, c in lines]
+    return cfg
+
+def save_config_fields(updates, recompose=False):
+    """Như save_config_field nhưng ghi nhiều field 1 lần (atomic), có thể dựng lại chữ."""
+    cfg = load_config()
+    cfg.update(updates)
+    if recompose:
+        compose_text_fields(cfg)
+    atomic_write_json(JSON_FILE, cfg)
+    try:
+        usb_path = find_usb_path()
+        if usb_path:
+            atomic_write_json(os.path.join(usb_path, "haituevent_config.json"), cfg)
+    except Exception:
+        pass
+    return cfg
+
 # Bộ giá trị mặc định của TOÀN BỘ phần "chữ VJ" (không đụng tới mode/w/h/x/y/scale_mode —
 # những field đó thuộc phần Mapping video, nút Reset không nên xoá luôn cấu hình mapping
 # đã căn chỉnh công phu cho từng màn LED). Dùng cho nút "↺ Reset cài đặt chữ".
@@ -264,6 +360,9 @@ DEFAULT_TEXT_FIELDS = {
     "text_x1": 0, "text_y1": 0, "text_x2": 1920, "text_y2": 1080,
     "text_scale_x": 100, "text_scale_y": 100,
     "text_auto_fit": "on",
+    "chase_width": 2, "show_mode": "always", "text_live": "in",
+    "layout": "single", "title_text": "", "sub_text": "", "title_size_pct": 45, "title_color": "#ffffff",
+    "list_enabled": "off", "text_list": "", "list_index": 0,
 }
 
 def get_network_info():
@@ -718,54 +817,103 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>VJ Text Studio - HaiTuEvent.com</title>
 <style>
-    body { font-family: 'Segoe UI', sans-serif; background: #0f172a; color: #f8fafc; margin: 0; padding: 0; padding-bottom: 90px; }
-    .header { background: #1e293b; padding: 15px; text-align: center; border-bottom: 2px solid #334155; }
-    h2 { color: #38bdf8; margin: 0; font-size: 20px; text-transform: uppercase; letter-spacing: 1px; }
-    .tabs { display: flex; background: #1e293b; border-bottom: 2px solid #334155; }
-    .tab { flex: 1; text-align: center; padding: 12px 5px; font-weight: bold; color: #94a3b8; cursor: pointer; font-size: 14px; transition: 0.2s; }
-    .tab.active { color: #38bdf8; border-bottom: 3px solid #38bdf8; background: #0f172a; }
-    .panel-container { padding: 15px; }
-    .panel { display: none; background: #1e293b; padding: 20px; border-radius: 12px; border: 1px solid #334155; }
+    * { box-sizing: border-box; } /* màu viết thẳng (không dùng biến CSS) để chạy cả trình duyệt cũ */
+    body { font-family: -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif; background: #0b1020; color: #e6edf7;
+           margin: 0; padding: 0 0 96px; font-size: 15px; -webkit-text-size-adjust: 100%; }
+    .topbar { position: sticky; top: 0; z-index: 50; background: rgba(11,16,32,.96); border-bottom: 1px solid #26324d; }
+    .brand { max-width: 760px; margin: 0 auto; display: flex; align-items: center; gap: 10px; padding: 12px 14px 8px; }
+    .brand-logo { width: 34px; height: 34px; border-radius: 10px; background: #0ea5e9; color: #fff; font-weight: 800;
+                  display: flex; align-items: center; justify-content: center; font-size: 15px; letter-spacing: .5px; }
+    .brand-name { font-weight: 800; font-size: 16px; line-height: 1.1; }
+    .brand-sub { color: #8b9bb8; font-size: 12px; }
+    .version-tag { margin-left: auto; padding: 3px 9px; border: 1px solid #26324d; border-radius: 999px; color: #8b9bb8; font-size: 12px; font-weight: 700; }
+    .tabs { max-width: 760px; margin: 0 auto; display: flex; gap: 6px; padding: 0 12px 10px; overflow-x: auto; }
+    .tab { flex: 1; min-width: 78px; text-align: center; padding: 9px 6px; border-radius: 10px; font-weight: 700; font-size: 13px;
+           color: #8b9bb8; background: #121a2e; border: 1px solid #26324d; cursor: pointer; white-space: nowrap; }
+    .tab .ico { display: block; font-size: 17px; line-height: 1.2; }
+    .tab.active { color: #04131a; background: #22d3ee; border-color: #22d3ee; }
+    .panel-container { max-width: 760px; margin: 0 auto; padding: 14px 12px; }
+    .panel { display: none; }
     .panel.active { display: block; }
-    label { font-size: 13px; font-weight: bold; color: #cbd5e1; display: block; margin-bottom: 5px; }
-    input, select { width: 100%; padding: 12px; margin-bottom: 15px; border-radius: 6px; border: 1px solid #475569; background: #0f172a; color: #fff; font-weight: bold; box-sizing: border-box; }
-    input[type="color"] { height: 44px; padding: 0; cursor: pointer; }
-    .row { display: flex; gap: 15px; flex-wrap: wrap; margin-bottom: 5px;}
-    .row > div { flex: 1; min-width: 140px;}
-    button.save { background: #0284c7; color: white; border: none; padding: 18px; border-radius: 8px; width: 90%; font-weight: bold; font-size: 16px; position: fixed; bottom: 15px; left: 5%; cursor: pointer; box-shadow: 0 4px 20px rgba(2, 132, 199, 0.6); z-index: 99;}
-    .segment { background: #0f172a; padding: 15px; border-radius: 8px; margin-bottom: 15px; border: 1px solid #334155; }
-    .file-manager-toolbar { display:flex; gap:10px; align-items:center; margin:14px 0; }
-    .file-search { flex:1; min-width:0; margin:0; padding:11px 13px; border-color:#334155; }
-    .file-refresh { border:0; border-radius:8px; padding:11px 14px; background:#2563eb; color:#fff; font-weight:bold; cursor:pointer; white-space:nowrap; }
-    .file-summary { margin:0 0 12px; color:#94a3b8; font-size:13px; }
-    .file-category-card { background:#0f172a; border:1px solid #334155; border-radius:12px; padding:14px; margin:0 0 12px; box-shadow:0 4px 14px rgba(0,0,0,.16); }
-    .file-category-head { display:flex; justify-content:space-between; align-items:center; gap:10px; padding-bottom:10px; border-bottom:1px solid #334155; }
+    .card { background: #121a2e; border: 1px solid #26324d; border-radius: 14px; margin-bottom: 14px; overflow: hidden; }
+    .card-head { display: flex; align-items: center; gap: 10px; padding: 13px 16px; border-bottom: 1px solid #26324d; }
+    .card-head h3 { margin: 0; font-size: 15px; font-weight: 800; letter-spacing: .2px; }
+    .card-head p { margin: 2px 0 0; color: #8b9bb8; font-size: 12px; font-weight: 500; }
+    .card-head .num { width: 26px; height: 26px; border-radius: 8px; background: #18223a; color: #22d3ee;
+                      display: flex; align-items: center; justify-content: center; font-weight: 800; font-size: 13px; flex: 0 0 26px; }
+    .card-body { padding: 14px 16px 4px; }
+    .card.fold .card-head { cursor: pointer; border-bottom-color: transparent; }
+    .card.fold .card-head:after { content: '▾'; margin-left: auto; color: #8b9bb8; font-size: 16px; }
+    .card.fold.open .card-head { border-bottom-color: #26324d; }
+    .card.fold.open .card-head:after { content: '▴'; }
+    .card.fold .card-body { display: none; }
+    .card.fold.open .card-body { display: block; }
+    .card.master { border-left: 4px solid; }
+    label { font-size: 12px; font-weight: 700; color: #8b9bb8; display: block; margin-bottom: 6px; text-transform: uppercase; letter-spacing: .3px; }
+    input, select, textarea { width: 100%; min-height: 44px; padding: 10px 12px; margin-bottom: 14px; border-radius: 10px; border: 1px solid #26324d;
+                    background: #0b1224; color: #e6edf7; font-weight: 600; font-size: 15px; font-family: inherit; }
+    input:focus, select:focus, textarea:focus { outline: none; border-color: #22d3ee; }
+    input[type="color"] { height: 44px; padding: 3px; cursor: pointer; }
+    input[type="file"] { padding: 9px; font-size: 13px; }
+    textarea { line-height: 1.5; }
+    .row { display: flex; gap: 12px; flex-wrap: wrap; }
+    .row > div { flex: 1; min-width: 140px; }
+    .hint { margin: -6px 0 14px; color: #8b9bb8; font-size: 12.5px; line-height: 1.45; }
+    .sub { background: #18223a; border: 1px solid #26324d; border-radius: 12px; padding: 12px 12px 0; margin-bottom: 14px; }
+    .btn { display: inline-block; width: 100%; min-height: 46px; padding: 12px; border: 0; border-radius: 10px; font-weight: 800; font-size: 14px;
+           cursor: pointer; color: #fff; background: #18223a; font-family: inherit; }
+    .btn-accent { background: #0ea5e9; }
+    .btn-ok { background: #15803d; }
+    .btn-warn { background: #c2410c; }
+    .btn-danger { background: transparent; border: 1px solid #7f1d1d; color: #fca5a5; }
+    .btn-ghost { background: #18223a; border: 1px solid #26324d; color: #e6edf7; }
+    .btn-step { flex: 1; min-height: 44px; border: 1px solid #26324d; border-radius: 10px; background: #18223a; color: #e6edf7;
+                font-weight: 800; font-size: 15px; cursor: pointer; }
+    .steps { display: flex; gap: 6px; margin-bottom: 8px; }
+    .stat-grid { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 14px; }
+    .stat { flex: 1 1 160px; background: #18223a; border: 1px solid #26324d; border-radius: 12px; padding: 10px 12px; }
+    .stat small { display: block; color: #8b9bb8; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .3px; }
+    .stat b { display: block; margin-top: 3px; font-size: 16px; word-break: break-all; }
+    .pill { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 800; }
+    .vol-big { text-align: center; font-size: 40px; font-weight: 800; margin: 2px 0 10px; color: #22c55e; }
+    .savebar { position: fixed; left: 0; right: 0; bottom: 0; z-index: 99; background: rgba(18,26,46,.97); border-top: 1px solid #26324d; padding: 10px 12px 12px; }
+    .savebar-inner { max-width: 760px; margin: 0 auto; display: flex; align-items: center; gap: 12px; }
+    .savebar-hint { color: #8b9bb8; font-size: 12px; line-height: 1.35; flex: 1; }
+    button.save { flex: 0 0 auto; min-width: 210px; min-height: 50px; padding: 0 22px; border: 0; border-radius: 12px; background: #0ea5e9;
+                  color: #fff; font-weight: 800; font-size: 16px; cursor: pointer; font-family: inherit; }
+    @media (max-width: 520px) { .savebar-hint { display: none; } button.save { width: 100%; } .row > div { min-width: 120px; } }
+    body[data-active-tab="4"] .savebar { display: none; }
+    .file-manager-toolbar { display:flex; gap:10px; align-items:center; margin:0 0 12px; }
+    .file-search { flex:1; min-width:0; margin:0; }
+    .file-refresh { border:1px solid #26324d; border-radius:10px; min-height:44px; padding:0 14px; background:#18223a; color:#e6edf7; font-weight:bold; cursor:pointer; white-space:nowrap; }
+    .file-summary { margin:0 0 12px; color:#8b9bb8; font-size:13px; }
+    .file-category-card { background:#18223a; border:1px solid #26324d; border-radius:12px; padding:12px; margin:0 0 12px; }
+    .file-category-head { display:flex; justify-content:space-between; align-items:center; gap:10px; padding-bottom:10px; border-bottom:1px solid #26324d; }
     .file-category-name { display:flex; align-items:center; gap:10px; min-width:0; }
-    .file-category-icon { width:38px; height:38px; display:grid; place-items:center; border-radius:10px; background:#1e293b; font-size:20px; }
-    .file-category-name h4 { margin:0; color:#e2e8f0; font-size:15px; }
-    .file-category-name small { color:#94a3b8; font-size:11px; }
-    .file-count { padding:5px 9px; border-radius:999px; background:#1e293b; color:#7dd3fc; font-size:12px; font-weight:bold; }
+    .file-category-icon { width:38px; height:38px; display:flex; align-items:center; justify-content:center; border-radius:10px; background:#121a2e; font-size:20px; }
+    .file-category-name h4 { margin:0; color:#e6edf7; font-size:15px; }
+    .file-category-name small { color:#8b9bb8; font-size:11px; }
+    .file-count { padding:5px 9px; border-radius:999px; background:#121a2e; color:#22d3ee; font-size:12px; font-weight:bold; }
     .file-items { display:grid; gap:8px; padding-top:10px; }
-    .file-item { display:grid; grid-template-columns:42px minmax(0,1fr) auto; align-items:center; gap:11px; padding:10px; border:1px solid #263449; border-radius:9px; background:#111c2f; }
+    .file-item { display:grid; grid-template-columns:42px minmax(0,1fr) auto; align-items:center; gap:11px; padding:10px; border:1px solid #26324d; border-radius:10px; background:#121a2e; }
     .file-item-icon { width:42px; height:42px; display:grid; place-items:center; border-radius:9px; font-size:20px; }
     .file-item-icon.image { background:#3b1d3d; }
     .file-item-icon.video { background:#142c49; }
-    .file-item-name { overflow:hidden; color:#f1f5f9; font-size:13px; font-weight:600; text-overflow:ellipsis; white-space:nowrap; }
-    .file-item-meta { display:flex; flex-wrap:wrap; gap:6px; margin-top:5px; color:#94a3b8; font-size:11px; }
-    .file-meta-chip { padding:3px 7px; border-radius:999px; background:#1e293b; }
-    .file-delete { border:1px solid #7f1d1d; border-radius:7px; padding:8px 10px; background:#3b1118; color:#fecaca; font-weight:bold; cursor:pointer; }
+    .file-item-name { overflow:hidden; color:#e6edf7; font-size:13px; font-weight:600; text-overflow:ellipsis; white-space:nowrap; }
+    .file-item-meta { display:flex; flex-wrap:wrap; gap:6px; margin-top:5px; color:#8b9bb8; font-size:11px; }
+    .file-meta-chip { padding:3px 7px; border-radius:999px; background:#18223a; }
+    .file-delete { border:1px solid #7f1d1d; border-radius:8px; padding:8px 10px; background:transparent; color:#fca5a5; font-weight:bold; cursor:pointer; }
     .file-delete:hover { background:#991b1b; color:white; }
-    .file-empty { padding:18px; border:1px dashed #475569; border-radius:9px; color:#94a3b8; text-align:center; }
-    @media (max-width:520px) { .file-manager-toolbar { align-items:stretch; } .file-item { grid-template-columns:36px minmax(0,1fr) auto; gap:8px; padding:8px; } .file-item-icon { width:36px; height:36px; } }
-    body[data-active-tab="4"] button.save { display:none; }
-    .stepper { display:flex; gap:6px; align-items:stretch; margin-bottom:15px; }
+    .file-empty { padding:18px; border:1px dashed #26324d; border-radius:10px; color:#8b9bb8; text-align:center; }
+    @media (max-width:520px) { .file-item { grid-template-columns:36px minmax(0,1fr) auto; gap:8px; padding:8px; } .file-item-icon { width:36px; height:36px; } }
+    .stepper { display:flex; gap:6px; align-items:stretch; margin-bottom:14px; }
     .stepper input { margin:0; text-align:center; font-size:18px; }
-    .stepper button { width:52px; flex:0 0 52px; border:none; border-radius:6px; background:#0284c7; color:#fff; font-size:24px; font-weight:bold; cursor:pointer; }
-    .ratio-chip { flex:1; min-width:70px; padding:10px 6px; border:1px solid #0ea5e9; border-radius:8px; background:#0c4a6e; color:#e0f2fe; font-weight:bold; cursor:pointer; }
-    .version-tag { display:inline-block; margin-left:8px; padding:3px 8px; border:1px solid #0ea5e9; border-radius:999px; color:#7dd3fc; font-size:12px; vertical-align:middle; }
-    .save-notice { margin:0 0 12px; padding:10px 12px; border-radius:8px; font-size:13px; font-weight:600; }
-    .release-notes { border-color:#0c4a6e; }
-    .release-notes ul { margin:8px 0 0; padding-left:20px; color:#cbd5e1; line-height:1.6; }
+    .stepper button { width:50px; flex:0 0 50px; border:1px solid #26324d; border-radius:10px; background:#18223a; color:#e6edf7; font-size:22px; font-weight:bold; cursor:pointer; }
+    .chips { display:flex; gap:8px; flex-wrap:wrap; margin:-4px 0 12px; }
+    .ratio-chip { flex:1; min-width:64px; min-height:40px; padding:8px 6px; border:1px solid #26324d; border-radius:10px; background:#18223a; color:#e6edf7; font-weight:bold; cursor:pointer; }
+    .save-notice { margin:0 0 12px; padding:11px 14px; border-radius:12px; font-size:13px; font-weight:700; }
+    .release-notes ul { margin:0 0 12px; padding-left:20px; color:#cbd5e1; line-height:1.6; font-size:14px; }
+    .preview { margin:0 0 14px; color:#22d3ee; font-size:13px; font-weight:600; }
 </style>
 <script>
     function switchTab(id) {
@@ -795,8 +943,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     }
     function handleMappingModeChange() {
         const portrait = document.getElementById('video_mode').value === 'portrait_crop';
-        document.getElementById('map_geometry').style.display = portrait ? 'none' : 'block';
-        document.getElementById('map_offsets').style.display = portrait ? 'none' : 'block';
+        document.getElementById('map_box').style.display = portrait ? 'none' : '';
         document.getElementById('portrait_crop_help').style.display = portrait ? 'block' : 'none';
         document.getElementById('portrait_ratio_box').style.display = portrait ? 'block' : 'none';
         updatePortraitPreview();
@@ -878,6 +1025,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         document.getElementById('post_text_y2').value = document.getElementById('text_y2').value;
         document.getElementById('post_text_scale_x').value = document.getElementById('text_scale_x').value;
         document.getElementById('post_text_auto_fit').value = document.getElementById('text_auto_fit').value;
+        ['chase_width', 'show_mode', 'layout', 'title_text', 'sub_text', 'title_size_pct', 'title_color',
+         'list_enabled', 'text_list'].forEach(k => document.getElementById('post_' + k).value = document.getElementById(k).value);
         document.getElementById('post_text_scale_y').value = document.getElementById('text_scale_y').value;
         document.getElementById('post_pos_mode').value = document.getElementById('pos_mode').value;
         document.getElementById('post_text_pos_x').value = document.getElementById('text_pos_x').value;
@@ -1096,337 +1245,424 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     }
 </script>
 </head>
-<body>
-    <div class="header"><h2>🎛️ VJ TEXT STUDIO - HAITUEVENT <span class="version-tag">V___APP_VERSION___</span></h2></div>
-    <div class="tabs">
-        <div id="tab-1" class="tab" onclick="switchTab(1)">🎬 MAPPING & PIP</div>
-        <div id="tab-2" class="tab active" onclick="switchTab(2)">✨ VJ TEXT & HIỆU ỨNG</div>
-        <div id="tab-3" class="tab" onclick="switchTab(3)">📡 HỆ THỐNG</div>
-        <div id="tab-4" class="tab" onclick="switchTab(4); if(!fileListLoaded) loadFileList();">📁 QUẢN LÝ FILE</div>
+<body data-active-tab="2">
+    <div class="topbar">
+        <div class="brand">
+            <div class="brand-logo">HT</div>
+            <div><div class="brand-name">VJ Text Studio</div><div class="brand-sub">HaiTuEvent.com · máy phát video LED</div></div>
+            <span class="version-tag">v___APP_VERSION___</span>
+        </div>
+        <div class="tabs">
+            <div id="tab-2" class="tab active" onclick="switchTab(2)"><span class="ico">✨</span>Chữ VJ</div>
+            <div id="tab-1" class="tab" onclick="switchTab(1)"><span class="ico">🖥️</span>Màn LED</div>
+            <div id="tab-3" class="tab" onclick="switchTab(3)"><span class="ico">📡</span>Hệ thống</div>
+            <div id="tab-4" class="tab" onclick="switchTab(4); if(!fileListLoaded) loadFileList();"><span class="ico">📁</span>File USB</div>
+        </div>
     </div>
-    
+
     <div class="panel-container">
         ___SAVE_NOTICE___
-        <!-- TAB 1: MAPPING -->
-        <div id="panel-1" class="panel">
-            <h3 style="margin-top:0; color:#38bdf8;">CẤU HÌNH XUẤT HDMI & PIP</h3>
-            <label>Chế độ hiển thị Video:</label>
-            <select id="video_mode" onchange="handleMappingModeChange()">
-                <option value="full" ___MODE_FULL___>Tràn viền (1920x1080)</option>
-                <option value="crop" ___MODE_CROP___>Mapping PIP (Scale & Pad HDMI)</option>
-                <option value="portrait_crop" ___MODE_PORTRAIT___>Theo tỉ lệ màn LED (màn dọc / gần vuông — cắt giữa, xuất 1920×1080)</option>
-            </select>
-            <div class="row" id="map_geometry">
-                <div><label>Ngang (W):</label><input type="number" id="map_w" min="1" max="1920" value="___VAL_W___" onchange="constrainMappingGeometry()"></div>
-                <div><label>Cao (H):</label><input type="number" id="map_h" min="1" max="1080" value="___VAL_H___" onchange="constrainMappingGeometry()"></div>
-            </div>
-            <div class="row" id="map_offsets">
-                <div><label>Lệch Trái (X):</label><input type="number" id="map_x" min="0" max="1920" value="___VAL_X___" onchange="constrainMappingGeometry()"></div>
-                <div><label>Lệch Trên (Y):</label><input type="number" id="map_y" min="0" max="1080" value="___VAL_Y___" onchange="constrainMappingGeometry()"></div>
-            </div>
-            <p style="margin:-6px 0 12px;color:#94a3b8;font-size:12px;">Scale &amp; Pad giữ vùng trong output 1920×1080; X/Y sẽ được giới hạn để W/H không tràn khỏi khung.</p>
-            <div id="portrait_ratio_box" style="display:none;">
-                <label>📏 Tỉ lệ màn LED (Rộng : Cao) — nhập theo mét hoặc theo pixel đều được, vd 2 : 3 hoặc 3 : 2,5:</label>
-                <div class="row">
-                    <div><label>Rộng:</label><div class="stepper"><button type="button" onclick="stepRatio('portrait_rw',-0.5)">−</button><input type="number" id="portrait_rw" min="0.1" max="100" step="0.1" value="___VAL_PRW___" oninput="updatePortraitPreview()"><button type="button" onclick="stepRatio('portrait_rw',0.5)">+</button></div></div>
-                    <div><label>Cao:</label><div class="stepper"><button type="button" onclick="stepRatio('portrait_rh',-0.5)">−</button><input type="number" id="portrait_rh" min="0.1" max="100" step="0.1" value="___VAL_PRH___" oninput="updatePortraitPreview()"><button type="button" onclick="stepRatio('portrait_rh',0.5)">+</button></div></div>
-                </div>
-                <div style="display:flex;gap:8px;flex-wrap:wrap;margin:-6px 0 12px;">
-                    <button type="button" class="ratio-chip" onclick="setPortraitRatio(2,3)">2 × 3</button>
-                    <button type="button" class="ratio-chip" onclick="setPortraitRatio(3,4)">3 × 4</button>
-                    <button type="button" class="ratio-chip" onclick="setPortraitRatio(9,16)">9 : 16</button>
-                    <button type="button" class="ratio-chip" onclick="setPortraitRatio(1,2)">1 × 2</button>
-                    <button type="button" class="ratio-chip" onclick="setPortraitRatio(1,1)">Vuông</button>
-                </div>
-                <p id="portrait_ratio_preview" style="margin:0 0 12px;color:#7dd3fc;font-size:13px;"></p>
-            </div>
-            <p id="portrait_crop_help" style="display:none;color:#94a3b8;font-size:12px;">Cắt giữa nguồn đúng tỉ lệ màn LED ở trên, rồi kéo giãn phủ kín output HDMI 1920×1080 (tín hiệu ra processor luôn 1920×1080). Processor LED map toàn khung vào màn dọc nên hình về đúng tỉ lệ, không méo. Video quay dọc bằng điện thoại được tự xoay đúng chiều. Chế độ này không dùng W/H/X/Y.</p>
-            <label>📐 Kích thước hiển thị video (giữ cố định, lưu vào USB — không cần chỉnh lại khi tắt/bật máy):</label>
-            <select id="scale_mode">
-                <option value="0" ___SCALE_0___>Gốc (giữ tỉ lệ, có thể có viền đen)</option>
-                <option value="1" ___SCALE_1___>Tràn viền (lấp đầy, có thể méo hình)</option>
-                <option value="2" ___SCALE_2___>Zoom (giữ tỉ lệ, cắt viền để lấp đầy)</option>
-            </select>
-        </div>
-
-        <!-- TAB 2: VJ TEXT & EFFECTS -->
+        <!-- TAB 2: CHỮ VJ -->
         <div id="panel-2" class="panel active">
-            <div class="segment" style="border:2px solid ___TEXT_ENABLED_BORDER_COLOR___; margin-bottom:15px;">
-                <label style="color:___TEXT_ENABLED_BORDER_COLOR___; font-size:15px;">🔌 Bật/Tắt hiển thị chữ VJ trên màn hình:</label>
-                <select id="text_enabled" style="margin-bottom:5px;">
-                    <option value="off" ___TEXT_ENABLED_OFF___>⭕ Tắt (mặc định — không hiện chữ nào cả)</option>
-                    <option value="on" ___TEXT_ENABLED_ON___>✅ Bật</option>
-                </select>
-                <p style="margin:5px 0 0 0; color:#94a3b8; font-size:12px;">Bật rồi Lưu Cấu Hình sẽ được ghi vào USB — lần khởi động sau tự bật lại đúng như đã chọn.</p>
-            </div>
             ___TEXT_RESET_MSG___
-            <form method="POST" action="/reset_text_settings"
-                  onsubmit="return confirm('Reset TOÀN BỘ cài đặt chữ VJ (chữ, font, màu, hiệu ứng, vị trí, vùng, tỉ lệ) về mặc định gốc? Không đụng tới cấu hình Mapping video.');"
-                  style="margin-bottom:15px;">
-                <button type="submit" style="width:100%; padding:12px; border:none; border-radius:8px; background:#ef4444; color:white; font-weight:bold; font-size:14px; cursor:pointer;">↺ RESET CÀI ĐẶT CHỮ (dùng khi lỡ chỉnh rối, cần về trạng thái chắc chắn hoạt động)</button>
-            </form>
-            <div style="background: #1e293b; padding: 15px; border-radius: 8px; margin-bottom: 15px; border: 1px solid #475569;">
-                <div class="row">
-                    <div style="flex: 2;">
-                        <label>🎬 Hiệu ứng chuyển động VJ:</label>
-                        <select id="global_effect">
-                            <option value="static" ___EFF_STATIC___>⏸️ Tĩnh (Hiệu ứng viền nổi khối)</option>
-                            <option value="scroll_left" ___EFF_SCROLL_L___>⬅️ Cuộn sang Trái (Marquee)</option>
-                            <option value="scroll_right" ___EFF_SCROLL_R___>➡️ Cuộn sang Phải</option>
-                            <option value="char_pop" ___EFF_POP___>🌊 Lượn Sóng (Wave từng chữ)</option>
-                            <option value="blink" ___EFF_BLINK___>✨ Nhấp nháy liên tục (Blink)</option>
-                            <option value="zoom" ___EFF_ZOOM___>🔍 Phóng to thu nhỏ nhịp nhàng</option>
-                            <option value="bounce" ___EFF_BOUNCE___>🏀 Nảy bóng (Bounce)</option>
-                            <option value="shake" ___EFF_SHAKE___>💥 Rung lắc (Shake / Impact)</option>
-                            <option value="rainbow_cycle" ___EFF_RAINBOW___>🌈 Đổi màu cầu vồng (Rainbow)</option>
-                            <option value="typewriter" ___EFF_TYPE___>⌨️ Gõ chữ (Typewriter)</option>
-                            <option value="slide_in" ___EFF_SLIDE___>🎯 Trượt vào & Dừng (Slide-in)</option>
-                        </select>
-                    </div>
-                    <div style="flex: 1;">
-                        <label>⚡ Tốc độ (1-10):</label>
-                        <input type="number" id="global_speed" min="1" max="10" value="___VAL_SPEED___">
-                    </div>
-                </div>
-                <div class="row">
-                    <div>
-                        <label>📍 Kiểu định vị chữ:</label>
-                        <select id="pos_mode" onchange="togglePosMode()">
-                            <option value="anchor" ___POSMODE_ANCHOR___>Theo vị trí neo (chọn nhanh Trên/Giữa/Dưới...)</option>
-                            <option value="custom" ___POSMODE_CUSTOM___>Toạ độ tuỳ chỉnh (chính xác từng pixel)</option>
-                        </select>
-                    </div>
-                </div>
-                <div class="row">
-                    <div>
-                        <label>↕️ Vị trí dọc (trong vùng):</label>
-                        <select id="pos_v">
-                            <option value="top" ___POSV_TOP___>Trên</option>
-                            <option value="middle" ___POSV_MID___>Giữa</option>
-                            <option value="bottom" ___POSV_BOT___>Dưới</option>
-                        </select>
-                    </div>
-                    <div>
-                        <label>↔️ Vị trí ngang (trong vùng):</label>
-                        <select id="pos_h">
-                            <option value="left" ___POSH_L___>Trái</option>
-                            <option value="center" ___POSH_C___>Giữa</option>
-                            <option value="right" ___POSH_R___>Phải</option>
-                        </select>
-                    </div>
-                    <div>
-                        <label>🎚️ Lề (px, chỉ áp dụng cho "Theo vị trí neo"):</label>
-                        <input type="number" id="pos_margin" min="0" max="500" value="___VAL_MARGIN___">
-                    </div>
-                </div>
-                <div class="row" id="custom_pos_row" style="display:___CUSTOM_POS_DISPLAY___;">
-                    <div><label>Toạ độ X (px, 0-1920):</label><input type="number" id="text_pos_x" min="0" max="1920" value="___VAL_TEXT_POS_X___"></div>
-                    <div><label>Toạ độ Y (px, 0-1080):</label><input type="number" id="text_pos_y" min="0" max="1080" value="___VAL_TEXT_POS_Y___"></div>
-                </div>
-                <div class="row">
-                    <div>
-                        <label>🌫️ Fade chuyển chữ:</label>
-                        <select id="fade">
-                            <option value="on" ___FADE_ON___>Bật (mượt, chuyên nghiệp)</option>
-                            <option value="off" ___FADE_OFF___>Tắt</option>
-                        </select>
-                    </div>
-                    <div>
-                        <label>⏱️ Thời gian fade (giây):</label>
-                        <input type="number" id="fade_duration" min="0.2" max="2" step="0.1" value="___VAL_FADE_DUR___">
-                    </div>
-                </div>
-            </div>
-
-            <div class="segment" style="border:1px solid #f59e0b;">
-                <label style="color:#f59e0b;">📐 Vùng hiển thị chữ — né phần màn LED bị che tại hiện trường (điểm đầu = góc trên-trái, điểm cuối = góc dưới-phải, theo toạ độ 1920x1080). Vị trí/hiệu ứng cuộn ở trên sẽ chạy TRONG vùng này thay vì toàn màn hình:</label>
-                <div class="row">
-                    <div><label>Điểm đầu X1:</label><input type="number" id="text_x1" min="0" max="1920" value="___VAL_TEXT_X1___"></div>
-                    <div><label>Điểm đầu Y1:</label><input type="number" id="text_y1" min="0" max="1080" value="___VAL_TEXT_Y1___"></div>
-                </div>
-                <div class="row">
-                    <div><label>Điểm cuối X2:</label><input type="number" id="text_x2" min="0" max="1920" value="___VAL_TEXT_X2___"></div>
-                    <div><label>Điểm cuối Y2:</label><input type="number" id="text_y2" min="0" max="1080" value="___VAL_TEXT_Y2___"></div>
-                </div>
-                <button type="button" onclick="setTextRegionFull()" style="width:100%; padding:10px; margin-bottom:15px; border:none; border-radius:6px; background:#475569; color:white; font-weight:bold; cursor:pointer;">↺ Đặt lại Toàn Màn Hình (0,0 → 1920,1080)</button>
-
-                <label>🔁 Tự bù độ rộng chữ theo tỉ lệ màn LED (chế độ "Theo tỉ lệ màn LED"):</label>
-                <select id="text_auto_fit">
-                    <option value="on" ___TEXT_AUTO_FIT_ON___>✅ Tự bù — chữ trên LED giữ đúng dáng, không bị hẹp ngang</option>
-                    <option value="off" ___TEXT_AUTO_FIT_OFF___>⭕ Tắt — tự chỉnh tay bằng Tỉ lệ Ngang/Dọc bên dưới</option>
-                </select>
-                <p style="margin:-8px 0 12px;color:#94a3b8;font-size:12px;">Khi bật, Tỉ lệ Ngang/Dọc bên dưới vẫn dùng để tinh chỉnh thêm (100% = đúng dáng).</p>
-                <label>📏 Tỉ lệ chữ riêng Ngang/Dọc — bù méo hình khi vùng Mapping PIP không đúng 16:9:</label>
-                <div class="row">
-                    <div>
-                        <label>Ngang: <span id="scale_x_display">___VAL_SCALE_X___</span>%</label>
-                        <div style="display:flex; gap:5px; margin-bottom:8px;">
-                            <button type="button" onclick="stepScale('x',-10)" style="flex:1; padding:14px 0; border:none; border-radius:6px; background:#475569; color:white; font-weight:bold; cursor:pointer;">−10</button>
-                            <button type="button" onclick="stepScale('x',-1)" style="flex:1; padding:14px 0; border:none; border-radius:6px; background:#475569; color:white; font-weight:bold; cursor:pointer;">−1</button>
-                            <button type="button" onclick="stepScale('x',1)" style="flex:1; padding:14px 0; border:none; border-radius:6px; background:#475569; color:white; font-weight:bold; cursor:pointer;">+1</button>
-                            <button type="button" onclick="stepScale('x',10)" style="flex:1; padding:14px 0; border:none; border-radius:6px; background:#475569; color:white; font-weight:bold; cursor:pointer;">+10</button>
-                        </div>
-                        <input type="number" id="text_scale_x" min="10" max="300" value="___VAL_SCALE_X___" oninput="document.getElementById('scale_x_display').textContent=this.value">
-                    </div>
-                    <div>
-                        <label>Dọc: <span id="scale_y_display">___VAL_SCALE_Y___</span>%</label>
-                        <div style="display:flex; gap:5px; margin-bottom:8px;">
-                            <button type="button" onclick="stepScale('y',-10)" style="flex:1; padding:14px 0; border:none; border-radius:6px; background:#475569; color:white; font-weight:bold; cursor:pointer;">−10</button>
-                            <button type="button" onclick="stepScale('y',-1)" style="flex:1; padding:14px 0; border:none; border-radius:6px; background:#475569; color:white; font-weight:bold; cursor:pointer;">−1</button>
-                            <button type="button" onclick="stepScale('y',1)" style="flex:1; padding:14px 0; border:none; border-radius:6px; background:#475569; color:white; font-weight:bold; cursor:pointer;">+1</button>
-                            <button type="button" onclick="stepScale('y',10)" style="flex:1; padding:14px 0; border:none; border-radius:6px; background:#475569; color:white; font-weight:bold; cursor:pointer;">+10</button>
-                        </div>
-                        <input type="number" id="text_scale_y" min="10" max="300" value="___VAL_SCALE_Y___" oninput="document.getElementById('scale_y_display').textContent=this.value">
-                    </div>
-                </div>
-            </div>
-            <div class="segment">
-                <label>✏️ Nội dung chữ VJ:</label>
-                <input type="text" class="text" value="___VAL_TEXT___">
-                <div class="row">
-                    <div>
-                        <label>🔠 Phông chữ (Tự quét từ USB/Fonts):</label>
-                        <select class="font">
-                            ___FONT_OPTIONS___
-                        </select>
-                    </div>
-                    <div style="max-width: 90px;"><label>🌈 Màu chữ:</label><input type="color" class="color" value="___VAL_COLOR___"></div>
-                </div>
-                <div class="row">
-                    <div style="flex: 1;"><label>📏 Cỡ chữ (px):</label><input type="number" class="size" value="___VAL_SIZE___"></div>
-                    <div style="flex: 2;">
-                        <label>🔳 Kiểu Viền & Hiệu ứng:</label>
-                        <select class="border">
-                            <option value="thick_black" ___BORD_BLACK___>Viền Đen Dày (Chống lẹm màn hình)</option>
-                            <option value="rainbow_outline" ___BORD_RAINBOW___>🌈 Viền cầu vồng nhẹ (không Glow)</option>
-                            <option value="pulse_outline" ___BORD_PULSE___>🌬️ Viền thở chậm (đen, không Glow)</option>
-                            <option value="double_edge" ___BORD_DOUBLE___>🌓 Viền kép màu (nét + bóng, không Glow)</option>
-                            <option value="contrast_outline" ___BORD_CONTRAST___>⚫⚪ Viền tương phản tự chọn (không Glow)</option>
-                            <option value="glow" ___BORD_GLOW___>🌟 Phát Sáng Neon (Glow)</option>
-                            <option value="shadow_3d" ___BORD_3D___>🧊 Đổ bóng khối 3D</option>
-                            <option value="outline_white" ___BORD_WHITE___>⬜ Viền Trắng Dày (Tương phản mạnh)</option>
-                            <option value="chunky_glow" ___BORD_CHUNKY___>💪 Viền Chunky + Glow (Nổi khối đậm)</option>
-                            <option value="metal_chrome" ___BORD_METAL___>🔩 Kim Loại Chrome</option>
-                            <option value="none" ___BORD_NONE___>Không viền</option>
-                        </select>
-                    </div>
-                </div>
-                <div class="segment">
-                    <label>🎨 Màu chữ tự động:</label>
+            ___UPLOAD_MSG___
+            <div class="card master" style="border-left-color:___TEXT_ENABLED_BORDER_COLOR___;">
+                <div class="card-head"><span class="num">1</span><div><h3>Chữ trên LED</h3><p>Bật chữ và chọn cách cho chữ hiện lên màn</p></div></div>
+                <div class="card-body">
                     <div class="row">
                         <div>
-                            <select id="text_color_mode">
-                                <option value="fixed" ___TEXT_COLOR_FIXED___>Màu cố định theo ô chọn màu</option>
-                                <option value="rainbow" ___TEXT_COLOR_RAINBOW___>Cầu vồng tự động</option>
+                            <label>Hiển thị chữ</label>
+                            <select id="text_enabled">
+                                <option value="off" ___TEXT_ENABLED_OFF___>⭕ Tắt — không hiện chữ</option>
+                                <option value="on" ___TEXT_ENABLED_ON___>✅ Bật</option>
                             </select>
                         </div>
                         <div>
-                            <label>⏱️ Thời gian cho 1 vòng màu (3–120 giây):</label>
-                            <input type="number" id="color_cycle_seconds" min="3" max="120" value="___COLOR_CYCLE_SECONDS___">
+                            <label>Cách hiện chữ</label>
+                            <select id="show_mode">
+                                <option value="always" ___SHOW_ALWAYS___>Luôn hiện khi bật chữ</option>
+                                <option value="manual" ___SHOW_MANUAL___>Bấm VÀO / RA trên màn cảm ứng</option>
+                            </select>
                         </div>
                     </div>
-                    <p style="margin:0;color:#94a3b8;font-size:12px;">Màu chữ chạy mượt độc lập với hiệu ứng chuyển động. Ở chế độ tự động, thời gian nhỏ hơn = đổi màu nhanh hơn.</p>
+                    <p class="hint">Bấm VÀO: chữ hiện dần rồi đứng yên. Bấm RA: chữ mờ dần rồi ẩn. Lưu xong cấu hình được ghi vào USB, bật máy lại vẫn giữ nguyên.</p>
                 </div>
-                ___UPLOAD_MSG___
-                <form method="POST" action="/upload_font" enctype="multipart/form-data" style="margin-top:5px;">
-                    <label>⬆️ Tải font (.ttf / .otf) thẳng lên USB (không cần rút USB ra cắm vào máy tính):</label>
-                    <div class="row" style="align-items:flex-end;">
-                        <div style="flex:2; margin-bottom:0;">
-                            <input type="file" name="font_file" accept=".ttf,.otf" required style="margin-bottom:0; padding:10px;">
+            </div>
+
+            <div class="card">
+                <div class="card-head"><span class="num">2</span><div><h3>Nội dung</h3><p>Chữ chính, bố cục nhiều dòng, danh sách tên</p></div></div>
+                <div class="card-body">
+                    <label>Nội dung chữ</label>
+                    <input type="text" class="text" value="___VAL_TEXT___" placeholder="Nhập chữ hiện trên LED">
+                    <div class="row">
+                        <div>
+                            <label>Bố cục</label>
+                            <select id="layout" onchange="document.getElementById('layout_box').style.display = this.value === 'title_name' ? 'block' : 'none'">
+                                <option value="single" ___LAYOUT_SINGLE___>Một khối chữ</option>
+                                <option value="title_name" ___LAYOUT_TITLE___>Tiêu đề + tên + dòng phụ</option>
+                            </select>
                         </div>
-                        <div style="flex:1; margin-bottom:0;">
-                            <button type="submit" style="width:100%; padding:12px; border:none; border-radius:6px; background:#16a34a; color:white; font-weight:bold; cursor:pointer;">Tải lên</button>
+                        <div>
+                            <label>Danh sách tên (TIẾP / LÙI)</label>
+                            <select id="list_enabled" onchange="document.getElementById('list_box').style.display = this.value === 'on' ? 'block' : 'none'">
+                                <option value="off" ___LIST_OFF___>Tắt</option>
+                                <option value="on" ___LIST_ON___>Bật — lấy tên từ danh sách</option>
+                            </select>
                         </div>
                     </div>
-                </form>
+                    <div id="layout_box" class="sub" style="display:___LAYOUT_BOX_DISPLAY___;">
+                        <div class="row">
+                            <div><label>Tiêu đề (dòng trên)</label><input type="text" id="title_text" maxlength="80" value="___VAL_TITLE_TEXT___" placeholder="LỄ THÀNH HÔN"></div>
+                            <div><label>Dòng phụ (dòng dưới)</label><input type="text" id="sub_text" maxlength="80" value="___VAL_SUB_TEXT___" placeholder="12.12.2026"></div>
+                        </div>
+                        <div class="row">
+                            <div><label>Cỡ 2 dòng nhỏ (% cỡ tên)</label><input type="number" id="title_size_pct" min="20" max="100" value="___VAL_TITLE_PCT___"></div>
+                            <div><label>Màu 2 dòng nhỏ</label><input type="color" id="title_color" value="___VAL_TITLE_COLOR___"></div>
+                        </div>
+                        <p class="hint">Tên to lấy từ ô Nội dung (hoặc từ danh sách tên nếu bật), cỡ và màu theo phần Kiểu chữ.</p>
+                    </div>
+                    <div id="list_box" class="sub" style="display:___LIST_BOX_DISPLAY___;">
+                        <label>Mỗi dòng một tên</label>
+                        <textarea id="text_list" rows="6" maxlength="8000" placeholder="Nguyễn Văn An&#10;Trần Thị Bình">___VAL_TEXT_LIST___</textarea>
+                        <p class="preview">___LIST_NOW___</p>
+                    </div>
+                </div>
+            </div>
+
+            <div class="card">
+                <div class="card-head"><span class="num">3</span><div><h3>Hiệu ứng</h3><p>Chuyển động, tốc độ và fade khi đổi chữ</p></div></div>
+                <div class="card-body">
+                    <div class="row">
+                        <div style="flex:2;">
+                            <label>Hiệu ứng chuyển động</label>
+                            <select id="global_effect">
+                                <option value="static" ___EFF_STATIC___>⏸️ Tĩnh</option>
+                                <option value="scroll_left" ___EFF_SCROLL_L___>⬅️ Cuộn sang trái</option>
+                                <option value="scroll_right" ___EFF_SCROLL_R___>➡️ Cuộn sang phải</option>
+                                <option value="char_pop" ___EFF_POP___>🌊 Lượn sóng từng chữ</option>
+                                <option value="blink" ___EFF_BLINK___>✨ Nhấp nháy</option>
+                                <option value="zoom" ___EFF_ZOOM___>🔍 Phóng to thu nhỏ</option>
+                                <option value="bounce" ___EFF_BOUNCE___>🏀 Nảy bóng</option>
+                                <option value="shake" ___EFF_SHAKE___>💥 Rung lắc</option>
+                                <option value="rainbow_cycle" ___EFF_RAINBOW___>🌈 Đổi màu cầu vồng</option>
+                                <option value="typewriter" ___EFF_TYPE___>⌨️ Gõ chữ</option>
+                                <option value="slide_in" ___EFF_SLIDE___>🎯 Trượt vào rồi dừng</option>
+                                <option value="chase" ___EFF_CHASE___>💡 Chase sáng từng chữ</option>
+                                <option value="decode" ___EFF_DECODE___>🔐 Giải mã chữ</option>
+                            </select>
+                        </div>
+                        <div><label>Tốc độ (1–10)</label><input type="number" id="global_speed" min="1" max="10" value="___VAL_SPEED___"></div>
+                    </div>
+                    <div class="row">
+                        <div><label>Vệt sáng Chase (1–8 chữ)</label><input type="number" id="chase_width" min="1" max="8" value="___VAL_CHASE_W___"></div>
+                        <div>
+                            <label>Fade khi đổi chữ</label>
+                            <select id="fade">
+                                <option value="on" ___FADE_ON___>Bật</option>
+                                <option value="off" ___FADE_OFF___>Tắt</option>
+                            </select>
+                        </div>
+                        <div><label>Thời gian fade (giây)</label><input type="number" id="fade_duration" min="0.2" max="2" step="0.1" value="___VAL_FADE_DUR___"></div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="card">
+                <div class="card-head"><span class="num">4</span><div><h3>Kiểu chữ</h3><p>Phông, cỡ, màu và viền</p></div></div>
+                <div class="card-body">
+                    <div class="row">
+                        <div style="flex:2;">
+                            <label>Phông chữ (quét từ USB/Fonts)</label>
+                            <select class="font">
+                                ___FONT_OPTIONS___
+                            </select>
+                        </div>
+                        <div><label>Cỡ chữ (px)</label><input type="number" class="size" value="___VAL_SIZE___"></div>
+                    </div>
+                    <div class="row">
+                        <div style="flex:0 0 96px;min-width:96px;"><label>Màu chữ</label><input type="color" class="color" value="___VAL_COLOR___"></div>
+                        <div>
+                            <label>Màu tự động</label>
+                            <select id="text_color_mode">
+                                <option value="fixed" ___TEXT_COLOR_FIXED___>Màu cố định</option>
+                                <option value="rainbow" ___TEXT_COLOR_RAINBOW___>Cầu vồng tự động</option>
+                            </select>
+                        </div>
+                        <div><label>1 vòng màu (3–120 giây)</label><input type="number" id="color_cycle_seconds" min="3" max="120" value="___COLOR_CYCLE_SECONDS___"></div>
+                    </div>
+                    <label>Kiểu viền</label>
+                    <select class="border">
+                        <option value="thick_black" ___BORD_BLACK___>Viền đen dày (chống lẹm màn)</option>
+                        <option value="rainbow_outline" ___BORD_RAINBOW___>🌈 Viền cầu vồng nhẹ</option>
+                        <option value="pulse_outline" ___BORD_PULSE___>🌬️ Viền thở chậm</option>
+                        <option value="double_edge" ___BORD_DOUBLE___>🌓 Viền kép (nét + bóng)</option>
+                        <option value="contrast_outline" ___BORD_CONTRAST___>⚫⚪ Viền tương phản tự chọn</option>
+                        <option value="glow" ___BORD_GLOW___>🌟 Phát sáng neon (Glow)</option>
+                        <option value="shadow_3d" ___BORD_3D___>🧊 Đổ bóng khối 3D</option>
+                        <option value="outline_white" ___BORD_WHITE___>⬜ Viền trắng dày</option>
+                        <option value="chunky_glow" ___BORD_CHUNKY___>💪 Viền chunky + glow</option>
+                        <option value="metal_chrome" ___BORD_METAL___>🔩 Kim loại chrome</option>
+                        <option value="none" ___BORD_NONE___>Không viền</option>
+                    </select>
+                </div>
+            </div>
+
+            <div class="card fold">
+                <div class="card-head" onclick="this.parentNode.classList.toggle('open')"><span class="num">5</span><div><h3>Vị trí chữ</h3><p>Neo Trên/Giữa/Dưới hoặc toạ độ chính xác</p></div></div>
+                <div class="card-body">
+                    <label>Kiểu định vị</label>
+                    <select id="pos_mode" onchange="togglePosMode()">
+                        <option value="anchor" ___POSMODE_ANCHOR___>Theo vị trí neo</option>
+                        <option value="custom" ___POSMODE_CUSTOM___>Toạ độ tuỳ chỉnh (pixel)</option>
+                    </select>
+                    <div class="row">
+                        <div>
+                            <label>Dọc</label>
+                            <select id="pos_v">
+                                <option value="top" ___POSV_TOP___>Trên</option>
+                                <option value="middle" ___POSV_MID___>Giữa</option>
+                                <option value="bottom" ___POSV_BOT___>Dưới</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label>Ngang</label>
+                            <select id="pos_h">
+                                <option value="left" ___POSH_L___>Trái</option>
+                                <option value="center" ___POSH_C___>Giữa</option>
+                                <option value="right" ___POSH_R___>Phải</option>
+                            </select>
+                        </div>
+                        <div><label>Lề (px)</label><input type="number" id="pos_margin" min="0" max="500" value="___VAL_MARGIN___"></div>
+                    </div>
+                    <div class="row" id="custom_pos_row" style="display:___CUSTOM_POS_DISPLAY___;">
+                        <div><label>X (0–1920)</label><input type="number" id="text_pos_x" min="0" max="1920" value="___VAL_TEXT_POS_X___"></div>
+                        <div><label>Y (0–1080)</label><input type="number" id="text_pos_y" min="0" max="1080" value="___VAL_TEXT_POS_Y___"></div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="card fold">
+                <div class="card-head" onclick="this.parentNode.classList.toggle('open')"><span class="num">6</span><div><h3>Vùng chữ &amp; bù tỉ lệ</h3><p>Né phần màn bị che, bù chữ hẹp khi màn không 16:9</p></div></div>
+                <div class="card-body">
+                    <p class="hint" style="margin-top:0;">Vùng chữ tính theo khung 1920×1080: điểm đầu là góc trên-trái, điểm cuối là góc dưới-phải. Vị trí và hiệu ứng cuộn chạy trong vùng này.</p>
+                    <div class="row">
+                        <div><label>Điểm đầu X1</label><input type="number" id="text_x1" min="0" max="1920" value="___VAL_TEXT_X1___"></div>
+                        <div><label>Điểm đầu Y1</label><input type="number" id="text_y1" min="0" max="1080" value="___VAL_TEXT_Y1___"></div>
+                    </div>
+                    <div class="row">
+                        <div><label>Điểm cuối X2</label><input type="number" id="text_x2" min="0" max="1920" value="___VAL_TEXT_X2___"></div>
+                        <div><label>Điểm cuối Y2</label><input type="number" id="text_y2" min="0" max="1080" value="___VAL_TEXT_Y2___"></div>
+                    </div>
+                    <button type="button" class="btn btn-ghost" onclick="setTextRegionFull()" style="margin-bottom:14px;">↺ Toàn màn hình (0,0 → 1920,1080)</button>
+                    <label>Tự bù độ rộng chữ theo tỉ lệ màn LED</label>
+                    <select id="text_auto_fit">
+                        <option value="on" ___TEXT_AUTO_FIT_ON___>✅ Tự bù — chữ giữ đúng dáng trên LED</option>
+                        <option value="off" ___TEXT_AUTO_FIT_OFF___>⭕ Tắt — chỉnh tay Ngang/Dọc bên dưới</option>
+                    </select>
+                    <p class="hint">Áp dụng ở chế độ "Theo tỉ lệ màn LED". Khi bật, Ngang/Dọc bên dưới vẫn dùng để tinh chỉnh thêm (100% = đúng dáng).</p>
+                    <div class="row">
+                        <div>
+                            <label>Ngang: <span id="scale_x_display">___VAL_SCALE_X___</span>%</label>
+                            <div class="steps">
+                                <button type="button" class="btn-step" onclick="stepScale('x',-10)">−10</button>
+                                <button type="button" class="btn-step" onclick="stepScale('x',-1)">−1</button>
+                                <button type="button" class="btn-step" onclick="stepScale('x',1)">+1</button>
+                                <button type="button" class="btn-step" onclick="stepScale('x',10)">+10</button>
+                            </div>
+                            <input type="number" id="text_scale_x" min="10" max="300" value="___VAL_SCALE_X___" oninput="document.getElementById('scale_x_display').textContent=this.value">
+                        </div>
+                        <div>
+                            <label>Dọc: <span id="scale_y_display">___VAL_SCALE_Y___</span>%</label>
+                            <div class="steps">
+                                <button type="button" class="btn-step" onclick="stepScale('y',-10)">−10</button>
+                                <button type="button" class="btn-step" onclick="stepScale('y',-1)">−1</button>
+                                <button type="button" class="btn-step" onclick="stepScale('y',1)">+1</button>
+                                <button type="button" class="btn-step" onclick="stepScale('y',10)">+10</button>
+                            </div>
+                            <input type="number" id="text_scale_y" min="10" max="300" value="___VAL_SCALE_Y___" oninput="document.getElementById('scale_y_display').textContent=this.value">
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="card fold">
+                <div class="card-head" onclick="this.parentNode.classList.toggle('open')"><span class="num">7</span><div><h3>Tải phông chữ lên USB</h3><p>File .ttf / .otf, không cần rút USB</p></div></div>
+                <div class="card-body">
+                    <form method="POST" action="/upload_font" enctype="multipart/form-data">
+                        <div class="row">
+                            <div style="flex:2;"><input type="file" name="font_file" accept=".ttf,.otf" required></div>
+                            <div><button type="submit" class="btn btn-ok" style="margin-bottom:14px;">Tải lên</button></div>
+                        </div>
+                    </form>
+                </div>
+            </div>
+
+            <div class="card fold">
+                <div class="card-head" onclick="this.parentNode.classList.toggle('open')"><span class="num">8</span><div><h3>Khôi phục cài đặt chữ</h3><p>Dùng khi lỡ chỉnh rối, cần về trạng thái chắc chắn chạy</p></div></div>
+                <div class="card-body">
+                    <form method="POST" action="/reset_text_settings"
+                          onsubmit="return confirm('Reset TOÀN BỘ cài đặt chữ VJ (chữ, font, màu, hiệu ứng, vị trí, vùng, tỉ lệ) về mặc định gốc? Không đụng tới cấu hình Mapping video.');">
+                        <button type="submit" class="btn btn-danger" style="margin-bottom:14px;">↺ Reset toàn bộ cài đặt chữ về mặc định</button>
+                    </form>
+                </div>
+            </div>
+        </div>
+
+        <!-- TAB 1: MÀN LED -->
+        <div id="panel-1" class="panel">
+            <div class="card">
+                <div class="card-head"><span class="num">1</span><div><h3>Chế độ ra màn LED</h3><p>Output HDMI luôn là 1920×1080</p></div></div>
+                <div class="card-body">
+                    <label>Chế độ hiển thị video</label>
+                    <select id="video_mode" onchange="handleMappingModeChange()">
+                        <option value="full" ___MODE_FULL___>Tràn viền 16:9 (1920×1080)</option>
+                        <option value="crop" ___MODE_CROP___>PIP — đặt video vào một vùng</option>
+                        <option value="portrait_crop" ___MODE_PORTRAIT___>Theo tỉ lệ màn LED (dọc / gần vuông)</option>
+                    </select>
+                    <div id="map_box">
+                        <div class="row" id="map_geometry">
+                            <div><label>Rộng W</label><input type="number" id="map_w" min="1" max="1920" value="___VAL_W___" onchange="constrainMappingGeometry()"></div>
+                            <div><label>Cao H</label><input type="number" id="map_h" min="1" max="1080" value="___VAL_H___" onchange="constrainMappingGeometry()"></div>
+                        </div>
+                        <div class="row" id="map_offsets">
+                            <div><label>Lệch trái X</label><input type="number" id="map_x" min="0" max="1920" value="___VAL_X___" onchange="constrainMappingGeometry()"></div>
+                            <div><label>Lệch trên Y</label><input type="number" id="map_y" min="0" max="1080" value="___VAL_Y___" onchange="constrainMappingGeometry()"></div>
+                        </div>
+                        <p class="hint" id="map_hint">Vùng PIP luôn nằm trong khung 1920×1080; X/Y tự giới hạn để W/H không tràn khỏi khung.</p>
+                    </div>
+                    <div id="portrait_ratio_box" class="sub" style="display:none;">
+                        <label>Tỉ lệ màn LED (rộng : cao) — mét hay pixel đều được</label>
+                        <div class="row">
+                            <div><label>Rộng</label><div class="stepper"><button type="button" onclick="stepRatio('portrait_rw',-0.5)">−</button><input type="number" id="portrait_rw" min="0.1" max="100" step="0.1" value="___VAL_PRW___" oninput="updatePortraitPreview()"><button type="button" onclick="stepRatio('portrait_rw',0.5)">+</button></div></div>
+                            <div><label>Cao</label><div class="stepper"><button type="button" onclick="stepRatio('portrait_rh',-0.5)">−</button><input type="number" id="portrait_rh" min="0.1" max="100" step="0.1" value="___VAL_PRH___" oninput="updatePortraitPreview()"><button type="button" onclick="stepRatio('portrait_rh',0.5)">+</button></div></div>
+                        </div>
+                        <div class="chips">
+                            <button type="button" class="ratio-chip" onclick="setPortraitRatio(2,3)">2 × 3</button>
+                            <button type="button" class="ratio-chip" onclick="setPortraitRatio(3,4)">3 × 4</button>
+                            <button type="button" class="ratio-chip" onclick="setPortraitRatio(9,16)">9 : 16</button>
+                            <button type="button" class="ratio-chip" onclick="setPortraitRatio(1,2)">1 × 2</button>
+                            <button type="button" class="ratio-chip" onclick="setPortraitRatio(1,1)">Vuông</button>
+                        </div>
+                        <p id="portrait_ratio_preview" class="preview"></p>
+                    </div>
+                    <p id="portrait_crop_help" class="hint" style="display:none;">Cắt giữa nguồn đúng tỉ lệ màn LED rồi phủ kín output 1920×1080. Processor map cả khung vào màn LED nên hình về đúng tỉ lệ, không méo. Video quay dọc bằng điện thoại được tự xoay đúng chiều.</p>
+                </div>
+            </div>
+            <div class="card">
+                <div class="card-head"><span class="num">2</span><div><h3>Cỡ hình video</h3><p>Giữ cố định, lưu vào USB</p></div></div>
+                <div class="card-body">
+                    <select id="scale_mode">
+                        <option value="0" ___SCALE_0___>Gốc — giữ tỉ lệ, có thể có viền đen</option>
+                        <option value="1" ___SCALE_1___>Tràn — lấp đầy, có thể méo hình</option>
+                        <option value="2" ___SCALE_2___>Zoom — giữ tỉ lệ, cắt viền để lấp đầy</option>
+                    </select>
+                </div>
             </div>
         </div>
 
         <!-- TAB 3: HỆ THỐNG -->
         <div id="panel-3" class="panel">
-            <h3 style="margin-top:0; color:#38bdf8;">TRẠNG THÁI HỆ THỐNG</h3>
-            <p>Thương hiệu: <b style="color:#38bdf8">HaiTuEvent.com</b></p>
-            <p>Trạng thái tự động lưu USB: <span style="background:#10b981;color:#fff;padding:2px 8px;border-radius:10px;">ĐÃ KÍCH HOẠT</span></p>
-
-            <div class="segment release-notes">
-                <h4 style="margin:0;color:#38bdf8;">📋 VERSION 2.0 — GHI CHÚ CẬP NHẬT</h4>
-                <ul>
-                    <li>Mapping Scale &amp; Pad được giới hạn trong khung 1920×1080 và áp dụng lại khi chuyển media.</li>
-                    <li>Chế độ "Theo tỉ lệ màn LED": chỉnh tỉ lệ màn (vd 2×3, 3×2,5) trên web và màn cảm ứng, luôn phủ kín output 1920×1080; tự xoay video quay dọc bằng điện thoại.</li>
-                    <li>Sửa lỗi Mapping PIP / Màn dọc ra HDMI không kín khung (hình bị thu nhỏ, viền đen).</li>
-                    <li>Hỗ trợ tải và phát ảnh rời cùng video; ảnh tự chuyển sau 10 giây.</li>
-                    <li>Làm mới quản lý file, tăng vùng bấm điều hướng và bổ sung FPS/CPU.</li>
-                </ul>
-            </div>
-
-            <div class="segment" style="margin-top:15px;">
-                <h4 style="margin:0 0 10px 0; color:#38bdf8;">🔊 ÂM LƯỢNG</h4>
-                <p style="text-align:center; font-size:32px; font-weight:bold; margin:5px 0; color:#00ff00;">___VOLUME_DISPLAY___%</p>
-                <div style="display:flex; gap:8px;">
-                    <form method="POST" action="/adjust_volume" style="flex:1; margin:0;"><input type="hidden" name="delta" value="-10"><button type="submit" style="width:100%; padding:16px 0; border:none; border-radius:8px; background:#475569; color:white; font-weight:bold; font-size:16px; cursor:pointer;">− 10</button></form>
-                    <form method="POST" action="/adjust_volume" style="flex:1; margin:0;"><input type="hidden" name="delta" value="-5"><button type="submit" style="width:100%; padding:16px 0; border:none; border-radius:8px; background:#475569; color:white; font-weight:bold; font-size:16px; cursor:pointer;">− 5</button></form>
-                    <form method="POST" action="/adjust_volume" style="flex:1; margin:0;"><input type="hidden" name="delta" value="5"><button type="submit" style="width:100%; padding:16px 0; border:none; border-radius:8px; background:#0284c7; color:white; font-weight:bold; font-size:16px; cursor:pointer;">+ 5</button></form>
-                    <form method="POST" action="/adjust_volume" style="flex:1; margin:0;"><input type="hidden" name="delta" value="10"><button type="submit" style="width:100%; padding:16px 0; border:none; border-radius:8px; background:#0284c7; color:white; font-weight:bold; font-size:16px; cursor:pointer;">+ 10</button></form>
+            <div class="card">
+                <div class="card-head"><span class="num">1</span><div><h3>Trạng thái</h3><p>Mạng và lưu cấu hình</p></div></div>
+                <div class="card-body">
+                    <div class="stat-grid">
+                        <div class="stat"><small>Địa chỉ IP</small><b style="color:#22d3ee;">___NET_IP___</b></div>
+                        <div class="stat"><small>Tên máy</small><b>___NET_HOSTNAME___</b></div>
+                        <div class="stat"><small>Wi-Fi</small><b>___NET_SSID___</b></div>
+                        <div class="stat"><small>Chế độ Wi-Fi</small><b>___NET_WIFI_MODE___</b></div>
+                        <div class="stat"><small>Tự lưu vào USB</small><b><span class="pill" style="background:#14532d;color:#86efac;">ĐANG BẬT</span></b></div>
+                    </div>
+                    <div class="row" style="align-items:center;margin-bottom:14px;">
+                        <div style="flex:0 0 auto;min-width:0;"><button id="performance_button" type="button" class="btn btn-ghost" onclick="showPerformance()" style="width:auto;padding:0 16px;">📊 Đo FPS / CPU</button></div>
+                        <div><span id="performance_result" aria-live="polite" style="color:#cbd5e1;font-weight:700;"></span></div>
+                    </div>
+                    <p class="hint">Mở trang này từ điện thoại khác: http://___NET_IP___:8080</p>
                 </div>
             </div>
 
-            <div class="segment" style="margin-top:15px;">
-                <h4 style="margin:0 0 10px 0; color:#38bdf8;">📡 THÔNG TIN MẠNG</h4>
-                <p style="margin:4px 0;">Tên máy: <b>___NET_HOSTNAME___</b></p>
-                <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:4px 0;">
-                    <p style="margin:0;">Địa chỉ IP: <b style="color:#00ff00">___NET_IP___</b></p>
-                    <button id="performance_button" type="button" onclick="showPerformance()" style="padding:8px 12px;border:0;border-radius:6px;background:#2563eb;color:white;font-weight:bold;cursor:pointer;white-space:nowrap;">📊 XEM FPS / CPU</button>
-                    <span id="performance_result" aria-live="polite" style="color:#cbd5e1;"></span>
+            <div class="card">
+                <div class="card-head"><span class="num">2</span><div><h3>Âm lượng</h3><p>Áp dụng ngay</p></div></div>
+                <div class="card-body">
+                    <div class="vol-big">___VOLUME_DISPLAY___%</div>
+                    <div class="steps" style="margin-bottom:14px;">
+                        <form method="POST" action="/adjust_volume" style="flex:1;margin:0;display:flex;"><input type="hidden" name="delta" value="-10"><button type="submit" class="btn-step">− 10</button></form>
+                        <form method="POST" action="/adjust_volume" style="flex:1;margin:0;display:flex;"><input type="hidden" name="delta" value="-5"><button type="submit" class="btn-step">− 5</button></form>
+                        <form method="POST" action="/adjust_volume" style="flex:1;margin:0;display:flex;"><input type="hidden" name="delta" value="5"><button type="submit" class="btn-step">+ 5</button></form>
+                        <form method="POST" action="/adjust_volume" style="flex:1;margin:0;display:flex;"><input type="hidden" name="delta" value="10"><button type="submit" class="btn-step">+ 10</button></form>
+                    </div>
                 </div>
-                <p style="margin:4px 0;">Wi-Fi: <b>___NET_SSID___</b></p>
-                <p style="margin:4px 0;">Chế độ Wi-Fi: <b>___NET_WIFI_MODE___</b></p>
-                <p style="margin:8px 0 0 0; color:#94a3b8; font-size:12px;">Truy cập trang này từ thiết bị khác qua: http://___NET_IP___:8080</p>
             </div>
 
-            ___RESTART_MSG___
-            <form method="POST" action="/restart_player"
-                  onsubmit="return confirm('Khởi động lại trình phát video? Video và chữ VJ sẽ tạm dừng vài giây rồi tự chạy lại.');"
-                  style="margin-top:15px;">
-                <button type="submit" style="width:100%; padding:14px; border:none; border-radius:8px; background:#ea580c; color:white; font-weight:bold; font-size:15px; cursor:pointer;">🔄 KHỞI ĐỘNG LẠI TRÌNH PHÁT</button>
-            </form>
+            <div class="card">
+                <div class="card-head"><span class="num">3</span><div><h3>Thao tác</h3><p>Dùng khi cần xử lý sự cố tại hiện trường</p></div></div>
+                <div class="card-body">
+                    ___RESTART_MSG___
+                    <form method="POST" action="/restart_player" style="margin-bottom:10px;"
+                          onsubmit="return confirm('Khởi động lại trình phát video? Video và chữ VJ sẽ tạm dừng vài giây rồi tự chạy lại.');">
+                        <button type="submit" class="btn btn-warn">🔄 Khởi động lại trình phát</button>
+                    </form>
+                    ___WIFI_MSG___
+                    <form method="POST" action="/enable_wifi_ap" style="margin-bottom:14px;">
+                        <button type="submit" class="btn btn-ok">📡 Bật trạm phát Wi-Fi dự phòng</button>
+                    </form>
+                </div>
+            </div>
 
-            ___WIFI_MSG___
-            <form method="POST" action="/enable_wifi_ap" style="margin-top:10px;">
-                <button type="submit" style="width:100%; padding:14px; border:none; border-radius:8px; background:#10b981; color:white; font-weight:bold; font-size:15px; cursor:pointer;">📡 BẬT TRẠM PHÁT WI-FI DỰ PHÒNG</button>
-            </form>
+            <div class="card fold release-notes">
+                <div class="card-head" onclick="this.parentNode.classList.toggle('open')"><span class="num">i</span><div><h3>Ghi chú phiên bản 2.0</h3><p>Những gì mới trong bản này</p></div></div>
+                <div class="card-body">
+                    <ul>
+                        <li>Chế độ "Theo tỉ lệ màn LED": chỉnh tỉ lệ màn (vd 2×3, 3×2,5) trên web và màn cảm ứng, luôn phủ kín output 1920×1080; tự xoay video quay dọc bằng điện thoại.</li>
+                        <li>Chữ VJ: chase sáng từng chữ, giải mã chữ, bấm VÀO/RA trên màn cảm ứng, bố cục tiêu đề + tên + dòng phụ, danh sách tên bấm TIẾP/LÙI.</li>
+                        <li>Tự bù độ rộng chữ theo tỉ lệ màn LED; QR vào Wi-Fi và QR mở trang chỉnh trên màn cảm ứng.</li>
+                        <li>Giao diện web và màn cảm ứng làm lại: gọn hơn, nút to hơn.</li>
+                        <li>Mapping PIP giới hạn trong khung 1920×1080; phát ảnh rời cùng video (ảnh tự chuyển sau 10 giây).</li>
+                    </ul>
+                </div>
+            </div>
         </div>
 
-        <!-- TAB 4: QUẢN LÝ FILE -->
+        <!-- TAB 4: FILE USB -->
         <div id="panel-4" class="panel">
-            <h3 style="margin-top:0; color:#38bdf8;">📁 QUẢN LÝ FILE TRÊN USB</h3>
             ___VIDEO_UPLOAD_MSG___
-            <div class="segment">
-                <label>⬆️ Tải video hoặc ảnh lên USB</label>
-                <p style="margin:-2px 0 10px;color:#94a3b8;font-size:12px;">Chọn danh mục đích. Ảnh tĩnh sẽ tự chuyển sau 10 giây.</p>
-                <select id="upload_category" name="category" required>
-                    <option value="DJ">DJ</option>
-                    <option value="Bolero">Bolero</option>
-                    <option value="AnhCuoi">Ảnh Cưới</option>
-                    <option value="HieuUng">Hiệu Ứng</option>
-                </select>
-                <input type="file" id="upload_file_input" accept=".mp4,.mkv,.avi,.mov,.ts,.jpg,.jpeg,.png,.webp,.bmp" style="padding:10px;">
-                <button type="button" id="upload_submit_btn" onclick="startVideoUpload()" style="width:100%; padding:14px; border:none; border-radius:8px; background:#16a34a; color:white; font-weight:bold; font-size:15px; cursor:pointer;">Tải video / ảnh lên</button>
-                <div id="upload_progress_wrap" style="display:none; margin-top:12px;">
-                    <div style="background:#0f172a; border-radius:8px; overflow:hidden; height:30px; border:1px solid #334155;">
-                        <div id="upload_progress_bar" style="background:#16a34a; height:100%; width:0%; transition:width 0.15s; display:flex; align-items:center; justify-content:center; color:white; font-weight:bold; font-size:13px; white-space:nowrap;">0%</div>
+            <div class="card">
+                <div class="card-head"><span class="num">1</span><div><h3>Tải video / ảnh lên USB</h3><p>Ảnh tĩnh tự chuyển sau 10 giây</p></div></div>
+                <div class="card-body">
+                    <div class="row">
+                        <div>
+                            <label>Danh mục</label>
+                            <select id="upload_category" name="category" required>
+                                <option value="DJ">DJ</option>
+                                <option value="Bolero">Bolero</option>
+                                <option value="AnhCuoi">Ảnh Cưới</option>
+                                <option value="HieuUng">Hiệu Ứng</option>
+                            </select>
+                        </div>
+                        <div style="flex:2;"><label>Chọn file</label><input type="file" id="upload_file_input" accept=".mp4,.mkv,.avi,.mov,.ts,.jpg,.jpeg,.png,.webp,.bmp"></div>
                     </div>
-                    <p id="upload_progress_text" style="text-align:center; margin:8px 0 0 0; color:#94a3b8; font-size:12px;"></p>
+                    <button type="button" id="upload_submit_btn" class="btn btn-ok" onclick="startVideoUpload()" style="margin-bottom:14px;">⬆️ Tải lên</button>
+                    <div id="upload_progress_wrap" style="display:none; margin-bottom:14px;">
+                        <div style="background:#0b1224; border-radius:10px; overflow:hidden; height:30px; border:1px solid #26324d;">
+                            <div id="upload_progress_bar" style="background:#16a34a; height:100%; width:0%; transition:width 0.15s; display:flex; align-items:center; justify-content:center; color:white; font-weight:bold; font-size:13px; white-space:nowrap;">0%</div>
+                        </div>
+                        <p id="upload_progress_text" style="text-align:center; margin:8px 0 0 0; color:#8b9bb8; font-size:12px;"></p>
+                    </div>
                 </div>
             </div>
-            <div class="file-manager-toolbar">
-                <input class="file-search" id="file_search" type="search" placeholder="🔎 Tìm tên tệp..." oninput="renderFileList()">
-                <button class="file-refresh" id="file_refresh_button" type="button" onclick="loadFileList()">↻ Làm mới</button>
+            <div class="card">
+                <div class="card-head"><span class="num">2</span><div><h3>File trên USB</h3><p>Tìm, xem dung lượng, xoá</p></div></div>
+                <div class="card-body">
+                    <div class="file-manager-toolbar">
+                        <input class="file-search" id="file_search" type="search" placeholder="🔎 Tìm tên file..." oninput="renderFileList()">
+                        <button class="file-refresh" id="file_refresh_button" type="button" onclick="loadFileList()">↻ Làm mới</button>
+                    </div>
+                    <p class="file-summary" id="file-list-summary"></p>
+                    <div id="file-list-container" style="color:#8b9bb8;margin-bottom:14px;">Đang tải danh sách file...</div>
+                </div>
             </div>
-            <p class="file-summary" id="file-list-summary"></p>
-            <div id="file-list-container" style="color:#94a3b8;">Đang tải danh sách file...</div>
         </div>
     </div>
-    
+
     <form method="POST" id="mainForm" style="display:none;">
         <input type="hidden" name="mode" id="post_mode">
         <input type="hidden" name="w" id="post_w"><input type="hidden" name="h" id="post_h">
@@ -1458,9 +1694,21 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <input type="hidden" name="text_pos_x" id="post_text_pos_x">
         <input type="hidden" name="text_pos_y" id="post_text_pos_y">
         <input type="hidden" name="text_enabled" id="post_text_enabled">
+        <input type="hidden" name="chase_width" id="post_chase_width">
+        <input type="hidden" name="show_mode" id="post_show_mode">
+        <input type="hidden" name="layout" id="post_layout">
+        <input type="hidden" name="title_text" id="post_title_text">
+        <input type="hidden" name="sub_text" id="post_sub_text">
+        <input type="hidden" name="title_size_pct" id="post_title_size_pct">
+        <input type="hidden" name="title_color" id="post_title_color">
+        <input type="hidden" name="list_enabled" id="post_list_enabled">
+        <input type="hidden" name="text_list" id="post_text_list">
         <input type="hidden" name="return_tab" id="post_return_tab" value="2">
     </form>
-    <button class="save" onclick="saveData()">🚀 LƯU CẤU HÌNH & TỰ ĐỘNG BẢO LƯU VÀO USB</button>
+    <div class="savebar"><div class="savebar-inner">
+        <div class="savebar-hint">Chỉnh xong bấm Lưu. Cấu hình áp dụng ngay và tự ghi vào USB.</div>
+        <button class="save" onclick="saveData()">💾 LƯU CẤU HÌNH</button>
+    </div></div>
 </body></html>"""
 
 class WebHandler(BaseHTTPRequestHandler):
@@ -1501,6 +1749,9 @@ class WebHandler(BaseHTTPRequestHandler):
             "pos_mode": "anchor", "text_pos_x": 960, "text_pos_y": 1000,
             "text_enabled": "off"
         }
+        config.update({k: v for k, v in DEFAULT_TEXT_FIELDS.items()
+                       if k in ("chase_width", "show_mode", "layout", "title_text", "sub_text",
+                                "title_size_pct", "title_color", "list_enabled", "text_list", "list_index")})
         try:
             if os.path.exists(JSON_FILE):
                 with open(JSON_FILE, "r", encoding="utf-8") as f: config.update(json.load(f))
@@ -1532,9 +1783,28 @@ class WebHandler(BaseHTTPRequestHandler):
         html = html.replace("___EFF_RAINBOW___", "selected" if config.get('effect') == 'rainbow_cycle' else "")
         html = html.replace("___EFF_TYPE___", "selected" if config.get('effect') == 'typewriter' else "")
         html = html.replace("___EFF_SLIDE___", "selected" if config.get('effect') == 'slide_in' else "")
+        html = html.replace("___EFF_CHASE___", "selected" if config.get('effect') == 'chase' else "")
+        html = html.replace("___EFF_DECODE___", "selected" if config.get('effect') == 'decode' else "")
+        html = html.replace("___VAL_CHASE_W___", str(safe_int(config.get('chase_width', 2), 2, lo=1, hi=8)))
+        html = html.replace("___SHOW_ALWAYS___", "" if config.get('show_mode') == 'manual' else "selected")
+        html = html.replace("___SHOW_MANUAL___", "selected" if config.get('show_mode') == 'manual' else "")
+        html = html.replace("___LAYOUT_SINGLE___", "" if config.get('layout') == 'title_name' else "selected")
+        html = html.replace("___LAYOUT_TITLE___", "selected" if config.get('layout') == 'title_name' else "")
+        html = html.replace("___LAYOUT_BOX_DISPLAY___", "block" if config.get('layout') == 'title_name' else "none")
+        html = html.replace("___VAL_TITLE_TEXT___", html_escape(config.get('title_text', '')))
+        html = html.replace("___VAL_SUB_TEXT___", html_escape(config.get('sub_text', '')))
+        html = html.replace("___VAL_TITLE_PCT___", str(safe_int(config.get('title_size_pct', 45), 45, lo=20, hi=100)))
+        html = html.replace("___VAL_TITLE_COLOR___", config.get('title_color', '#ffffff') if HEX_COLOR_RE.match(str(config.get('title_color', ''))) else '#ffffff')
+        html = html.replace("___LIST_ON___", "selected" if config.get('list_enabled') == 'on' else "")
+        html = html.replace("___LIST_OFF___", "" if config.get('list_enabled') == 'on' else "selected")
+        html = html.replace("___LIST_BOX_DISPLAY___", "block" if config.get('list_enabled') == 'on' else "none")
+        _items = parse_text_list(config.get('text_list', ''))
+        _idx = safe_int(config.get('list_index', 0), 0, lo=0, hi=max(0, len(_items) - 1))
+        html = html.replace("___LIST_NOW___", html_escape(f"Đang hiện: {_idx + 1}/{len(_items)} · {_items[_idx]}" if _items else "Danh sách đang trống"))
+        html = html.replace("___VAL_TEXT_LIST___", html_escape(config.get('text_list', '')))
         
         html = html.replace("___VAL_SPEED___", str(config.get('speed', 5)))
-        html = html.replace("___VAL_TEXT___", config.get('text_raw', 'Màn Hình Led Hải Tú'))
+        html = html.replace("___VAL_TEXT___", html_escape(config.get('text_raw', 'Màn Hình Led Hải Tú')))
         html = html.replace("___VAL_COLOR___", config.get('color', '#00ffff'))
         text_color_mode = config.get('text_color_mode', 'fixed')
         if text_color_mode not in ('fixed', 'rainbow'):
@@ -1727,8 +1997,7 @@ class WebHandler(BaseHTTPRequestHandler):
         b = parsed.get('border', ['thick_black'])[0]
         if b not in ("thick_black", "rainbow_outline", "pulse_outline", "double_edge", "contrast_outline", "glow", "shadow_3d", "outline_white", "chunky_glow", "metal_chrome", "none"): b = "thick_black"
         effect = parsed.get('effect', ['static'])[0]
-        if effect not in ("static", "scroll_left", "scroll_right", "char_pop", "blink", "zoom",
-                           "bounce", "shake", "rainbow_cycle", "typewriter", "slide_in"): effect = "static"
+        if effect not in TEXT_EFFECTS: effect = "static"
         speed = safe_int(parsed.get('speed', ['5'])[0], 5, lo=1, hi=10)
         text_color_mode = parsed.get('text_color_mode', ['fixed'])[0]
         if text_color_mode not in ("fixed", "rainbow"): text_color_mode = "fixed"
@@ -1813,8 +2082,28 @@ class WebHandler(BaseHTTPRequestHandler):
             "text_enabled": text_enabled,
             "text_scale_x": text_scale_x, "text_scale_y": text_scale_y,
             "text_auto_fit": "off" if parsed.get('text_auto_fit', ['on'])[0] == "off" else "on",
-            "ass": ass_str
+            "ass": ass_str,
+            # --- chữ VJ nâng cao (v2.1) ---
+            "chase_width": safe_int(parsed.get('chase_width', ['2'])[0], 2, lo=1, hi=8),
+            "show_mode": "manual" if parsed.get('show_mode', ['always'])[0] == "manual" else "always",
+            "layout": "title_name" if parsed.get('layout', ['single'])[0] == "title_name" else "single",
+            "title_text": parsed.get('title_text', [''])[0][:80],
+            "sub_text": parsed.get('sub_text', [''])[0][:80],
+            "title_size_pct": safe_int(parsed.get('title_size_pct', ['45'])[0], 45, lo=20, hi=100),
+            "title_color": parsed.get('title_color', ['#ffffff'])[0] if HEX_COLOR_RE.match(parsed.get('title_color', ['#ffffff'])[0]) else "#ffffff",
+            "list_enabled": "on" if parsed.get('list_enabled', ['off'])[0] == "on" else "off",
+            "text_list": "\n".join(parse_text_list(parsed.get('text_list', [''])[0][:8000])),
         }
+        # Giữ các field chỉ đổi từ màn cảm ứng (đang VÀO/RA, đang ở tên thứ mấy) — form web không
+        # gửi chúng, nếu không giữ lại thì mỗi lần Lưu trên web sẽ reset giữa chừng show.
+        try:
+            old_cfg = load_config()
+        except Exception:
+            old_cfg = {}
+        data["text_live"] = "out" if old_cfg.get("text_live") == "out" else "in"
+        n_items = len(parse_text_list(data["text_list"]))
+        data["list_index"] = safe_int(old_cfg.get("list_index", 0), 0, lo=0, hi=max(0, n_items - 1))
+        compose_text_fields(data)
 
         # Lưu vào hệ thống — ghi atomic để marquee.lua (đang poll file mỗi giây)
         # không bao giờ đọc trúng file JSON dở dang.
@@ -2143,11 +2432,7 @@ class WebHandler(BaseHTTPRequestHandler):
         try:
             cfg = load_config()
             cfg.update(DEFAULT_TEXT_FIELDS)
-            cfg["ass"] = build_ass_string(
-                DEFAULT_TEXT_FIELDS["font"], DEFAULT_TEXT_FIELDS["color"],
-                DEFAULT_TEXT_FIELDS["size"], DEFAULT_TEXT_FIELDS["border"],
-                DEFAULT_TEXT_FIELDS["text_raw"]
-            )
+            compose_text_fields(cfg)
             atomic_write_json(JSON_FILE, cfg)
             usb_path = find_usb_path()
             if usb_path:
@@ -2166,32 +2451,51 @@ def start_web_server():
     server.serve_forever()
 
 # ---------------------------------------------------------------------------------------------
-# GIAO DIỆN CẢM ỨNG 480x320 (HMI)
-# Bố cục mới (v2.1): chữ to, nút cao, trạng thái đổi màu theo tình huống để nhìn lướt trong show.
-#   Hàng 1: trạng thái (xanh = đang phát, vàng = tạm dừng, xám = dừng, đỏ = lỗi) + nút cài đặt
-#   Hàng 2: 4 mục phát, mục đang phát sáng màu, mục khác tối đi
-#   Hàng 3: tên bài + thời gian + thanh tua to
-#   Hàng 4: ◀◀ | PAUSE/PLAY | STOP | ▶▶
-#   Hàng 5: MÀN (chế độ hiển thị + tỉ lệ dọc) | SIZE | CHỮ bật/tắt | LẶP | USB
-#   Còn lại: danh sách bài
+# GIAO DIỆN CẢM ỨNG 480x320 (HMI) — bố cục v2.2
+#   Thanh trên: trạng thái (xanh = đang phát, vàng = tạm dừng, xám = dừng, đỏ = lỗi) + nút ⚙
+#   4 mục phát: mục đang phát tô đầy màu, mục khác chỉ chữ màu
+#   Thẻ đang phát: tên bài + thời gian + thanh tua
+#   ◀◀ | PAUSE/PLAY | STOP | ▶▶
+#   Dưới trái: danh sách bài (nút ▲▼ cuộn trang). Dưới phải: 6 ô chức năng 2 dòng
+#   (MÀN LED, CỠ HÌNH, CHỮ VJ, LẶP, USB, QR WEB) — dòng nhỏ là tên, dòng to là trạng thái.
 # ---------------------------------------------------------------------------------------------
 HMI_FONT = "DejaVu Sans"
-HMI_BG = "#0b1220"
-HMI_PANEL = "#1e293b"
+HMI_BG = "#0a0f1c"        # nền
+HMI_PANEL = "#111a2c"     # thanh tiêu đề / khung
+HMI_CARD = "#1a2540"      # nút / ô thường
+HMI_LINE = "#2a3a5c"      # viền, rãnh thanh tua
+HMI_TEXT = "#e8eef8"
+HMI_MUTED = "#8ea3c4"
+HMI_DIM = "#56688a"       # chữ nút đang khoá
+HMI_ACCENT = "#22d3ee"    # xanh ngọc nhấn
+HMI_GREEN = "#16a34a"
+HMI_AMBER = "#f59e0b"
+HMI_RED = "#dc2626"
+HMI_BLUE = "#2563eb"
+HMI_VIOLET = "#7c3aed"
 
-# (tên nút, màu khi đang phát, màu khi không chọn, thư mục)
+def shade(color, f=0.75):
+    """Màu tối hơn cho lúc đang chạm (activebackground)."""
+    try:
+        r, g, b = (int(color[i:i + 2], 16) for i in (1, 3, 5))
+        return "#%02x%02x%02x" % (int(r * f), int(g * f), int(b * f))
+    except (TypeError, ValueError):
+        return color
+
+# (tên nút, màu của mục, thư mục)
 HMI_CATEGORIES = [
-    ("DJ", "#ef4444", "#5b1a1a", "DJ"),
-    ("BOLERO", "#0ea5e9", "#0c3a52", "Bolero"),
-    ("ẢNH CƯỚI", "#ec4899", "#5a1d3c", "AnhCuoi"),
-    ("HIỆU ỨNG", "#8b5cf6", "#35215f", "HieuUng"),
+    ("DJ", "#ef4444", "DJ"),
+    ("BOLERO", "#0ea5e9", "Bolero"),
+    ("ẢNH CƯỚI", "#ec4899", "AnhCuoi"),
+    ("HIỆU ỨNG", "#8b5cf6", "HieuUng"),
 ]
 
 # Chế độ hiển thị (field "mode" trong led_mapping.json) — dùng chung với trang web.
+# (mã, nhãn nút 2 dòng, giải thích hiện dưới hàng nút)
 HMI_VIDEO_MODES = [
-    ("full", "TRÀN VIỀN 16:9", "Phát nguyên khung 1920×1080"),
-    ("crop", "PIP", "Vùng W/H/X/Y đã chỉnh trên web"),
-    ("portrait_crop", "THEO TỈ LỆ MÀN LED", "Dọc / gần vuông: cắt giữa đúng tỉ lệ, ra 1920×1080"),
+    ("full", "TRÀN VIỀN\n16:9", "Phát nguyên khung 1920×1080"),
+    ("crop", "PIP\nVÙNG WEB", "Dùng vùng W/H/X/Y đã chỉnh trên trang web"),
+    ("portrait_crop", "THEO TỈ LỆ\nMÀN LED", "Cắt giữa đúng tỉ lệ màn LED, vẫn ra 1920×1080"),
 ]
 PORTRAIT_PRESETS = [(2, 3), (3, 4), (9, 16), (1, 2)]
 
@@ -2232,6 +2536,45 @@ def fmt_ratio_part(v):
     return str(int(v)) if v == int(v) else str(v).replace(".", ",")  # 2,5 kiểu Việt
 
 
+class HmiTile(tk.Frame):
+    """Ô chức năng 2 dòng: dòng nhỏ = tên, dòng to = trạng thái; vạch màu bên trái báo trạng thái.
+    Chạm cả ô (khung hoặc chữ) đều nhận. Có đổi màu lúc đang chạm cho cảm giác bấm."""
+    def __init__(self, parent, caption, command):
+        super().__init__(parent, bg=HMI_CARD, cursor="none")
+        self.command = command
+        self.stripe = tk.Frame(self, bg=HMI_LINE, width=5)
+        self.stripe.pack(side=tk.LEFT, fill=tk.Y)
+        body = tk.Frame(self, bg=HMI_CARD)
+        body.pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=(6, 2))
+        self.lbl_cap = tk.Label(body, text=caption, font=(HMI_FONT, 7, "bold"), bg=HMI_CARD, fg=HMI_MUTED, anchor="w")
+        self.lbl_cap.pack(fill=tk.X, pady=(3, 0))
+        self.lbl_val = tk.Label(body, text="", font=(HMI_FONT, 10, "bold"), bg=HMI_CARD, fg=HMI_TEXT, anchor="w")
+        self.lbl_val.pack(fill=tk.X)
+        self._parts = (self, body, self.lbl_cap, self.lbl_val)
+        for w in self._parts:
+            w.bind("<ButtonPress-1>", self._press)
+            w.bind("<ButtonRelease-1>", self._release)
+
+    def _paint_bg(self, bg):
+        for w in self._parts:
+            w.config(bg=bg)
+
+    def _press(self, _e):
+        self._paint_bg(HMI_LINE)
+
+    def _release(self, _e):
+        self._paint_bg(HMI_CARD)
+        if self.command:
+            self.command()
+
+    def set(self, value, color):
+        self.lbl_val.config(text=value, fg=color)
+        self.stripe.config(bg=color)
+
+    def cget_value(self):
+        return self.lbl_val.cget("text")
+
+
 class HMIApp:
     def __init__(self, root):
         self.root = root
@@ -2260,6 +2603,7 @@ class HMIApp:
         self.portrait_rh = safe_ratio_part(cfg.get('portrait_rh', 16), 16)
         self.text_enabled = cfg.get('text_enabled', 'off') == 'on'
         self.text_auto_fit = cfg.get('text_auto_fit', 'on') != 'off'
+        self.load_text_state(cfg)
 
         threading.Thread(target=start_web_server, daemon=True).start()
         self.setup_ui()
@@ -2268,85 +2612,130 @@ class HMIApp:
         self.root.after(1000, self.auto_start)
 
     # ------------------------------------------------------------------ dựng giao diện
-    def _btn(self, parent, text, bg, command, fg="white", size=11, **kw):
+    def _btn(self, parent, text, bg, command, fg=HMI_TEXT, size=11, **kw):
+        # activebackground = bg: trên màn cảm ứng con trỏ nằm lại chỗ vừa chạm, nếu để màu "hover"
+        # khác thì nút vừa bấm cứ tối mãi -> nhìn như đang kẹt.
         return tk.Button(parent, text=text, bg=bg, fg=fg, activebackground=bg, activeforeground=fg,
-                         font=(HMI_FONT, size, "bold"), bd=0, highlightthickness=0, relief=tk.FLAT,
-                         command=command, **kw)
+                         disabledforeground=HMI_DIM, font=(HMI_FONT, size, "bold"), bd=0,
+                         highlightthickness=0, relief=tk.FLAT, command=command, **kw)
+
+    def _set_btn(self, b, text=None, bg=None, fg=None):
+        """Đổi chữ / màu nút (màu lúc chạm đi theo)."""
+        kw = {}
+        if text is not None: kw["text"] = text
+        if bg is not None: kw.update(bg=bg, activebackground=bg)
+        if fg is not None: kw.update(fg=fg, activeforeground=fg)
+        b.config(**kw)
+
+    def _popup(self):
+        pop = tk.Toplevel(self.root)
+        pop.geometry("480x320+0+0")
+        pop.configure(bg=HMI_BG)
+        pop.config(cursor="none")
+        pop.transient(self.root)
+        try: pop.grab_set()
+        except tk.TclError: pass  # có thể đang có cửa sổ khác giữ grab
+        return pop
+
+    def _header(self, pop, title, close_text="XONG ✓", close_bg=HMI_GREEN, on_close=None):
+        """Thanh tiêu đề chung cho mọi màn phụ: vạch nhấn + tên màn + nút đóng to bên phải."""
+        head = tk.Frame(pop, bg=HMI_PANEL, height=40)
+        head.pack(fill=tk.X)
+        head.pack_propagate(False)
+        tk.Frame(head, bg=HMI_ACCENT, width=5).pack(side=tk.LEFT, fill=tk.Y)
+        tk.Label(head, text=title, font=(HMI_FONT, 12, "bold"), bg=HMI_PANEL, fg=HMI_TEXT).pack(side=tk.LEFT, padx=10)
+        self._btn(head, close_text, close_bg, on_close or pop.destroy, size=11, padx=16).pack(side=tk.RIGHT, fill=tk.Y)
+        return head
+
+    def _row(self, parent, h, padx=6, pady=3, bg=HMI_BG):
+        f = tk.Frame(parent, bg=bg, height=h)
+        f.pack(fill=tk.X, padx=padx, pady=pady)
+        f.pack_propagate(False)
+        return f
 
     def setup_ui(self):
-        # Hàng 1: trạng thái
-        frame_top = tk.Frame(self.root, bg=HMI_PANEL, height=34)
+        # Thanh trên: trạng thái + cài đặt
+        frame_top = tk.Frame(self.root, bg=HMI_PANEL, height=32)
         frame_top.pack(fill=tk.X, side=tk.TOP)
         frame_top.pack_propagate(False)
-        self.lbl_status = tk.Label(frame_top, text="SẴN SÀNG", font=(HMI_FONT, 12, "bold"),
+        tk.Frame(frame_top, bg=HMI_ACCENT, width=5).pack(side=tk.LEFT, fill=tk.Y)
+        self.lbl_status = tk.Label(frame_top, text="SẴN SÀNG", font=(HMI_FONT, 11, "bold"),
                                    bg=HMI_PANEL, fg="#22c55e", anchor="w")
         self.lbl_status.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=8)
-        self._btn(frame_top, "⚙ CÀI ĐẶT", "#475569", self.open_settings, size=10, padx=10).pack(side=tk.RIGHT, fill=tk.Y)
+        self._btn(frame_top, "⚙ CÀI ĐẶT", HMI_CARD, self.open_settings, size=10, padx=12).pack(side=tk.RIGHT, fill=tk.Y)
 
-        # Hàng 2: mục phát
-        frame_cat = tk.Frame(self.root, bg=HMI_BG, height=46)
-        frame_cat.pack(fill=tk.X, padx=3, pady=(4, 2))
-        frame_cat.pack_propagate(False)
+        # 4 mục phát
+        frame_cat = self._row(self.root, 40, padx=4, pady=(4, 2))
         self.cat_buttons = {}
-        for text, on_color, off_color, cat in HMI_CATEGORIES:
-            b = self._btn(frame_cat, text, off_color, lambda c=cat: self.play_category(c), size=11)
+        for text, color, cat in HMI_CATEGORIES:
+            b = self._btn(frame_cat, text, HMI_CARD, lambda c=cat: self.play_category(c), fg=color, size=11)
             b.pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
-            self.cat_buttons[cat] = (b, on_color, off_color)
+            self.cat_buttons[cat] = (b, color)
 
-        # Hàng 3: đang phát + thời gian + thanh tua
+        # Thẻ đang phát: tên + thời gian + thanh tua
         frame_info = tk.Frame(self.root, bg=HMI_PANEL)
-        frame_info.pack(fill=tk.X, padx=5, pady=2)
+        frame_info.pack(fill=tk.X, padx=6, pady=2)
         frame_labels = tk.Frame(frame_info, bg=HMI_PANEL)
-        frame_labels.pack(fill=tk.X, padx=6)
+        frame_labels.pack(fill=tk.X, padx=8, pady=(3, 0))
         self.lbl_now_playing = tk.Label(frame_labels, text="Chưa chọn bài", font=(HMI_FONT, 10, "bold"),
-                                        bg=HMI_PANEL, fg="#fbbf24", anchor="w")
+                                        bg=HMI_PANEL, fg="#fcd34d", anchor="w")
         self.lbl_now_playing.pack(side=tk.LEFT, expand=True, fill=tk.X)
-        self.lbl_time = tk.Label(frame_labels, text="00:00 / 00:00", font=(HMI_FONT, 12, "bold"),
-                                 bg=HMI_PANEL, fg="#22c55e")
+        self.lbl_time = tk.Label(frame_labels, text="00:00 / 00:00", font=(HMI_FONT, 11, "bold"),
+                                 bg=HMI_PANEL, fg=HMI_ACCENT)
         self.lbl_time.pack(side=tk.RIGHT)
         self.progress_var = tk.DoubleVar()
         self.scale_progress = tk.Scale(frame_info, variable=self.progress_var, orient=tk.HORIZONTAL, showvalue=0,
-                                       bg=HMI_PANEL, troughcolor="#334155", activebackground="#38bdf8",
-                                       highlightthickness=0, bd=0, sliderlength=34, width=18, from_=0, to=1)
-        self.scale_progress.pack(fill=tk.X, padx=4, pady=(0, 3))
+                                       bg=HMI_ACCENT, troughcolor=HMI_LINE, activebackground="#67e8f9",
+                                       highlightthickness=0, bd=0, sliderlength=30, width=16, from_=0, to=1,
+                                       sliderrelief=tk.FLAT)
+        self.scale_progress.pack(fill=tk.X, padx=8, pady=(2, 6))
         self.scale_progress.bind("<Button-1>", lambda e: setattr(self, 'is_seeking', True))
         self.scale_progress.bind("<ButtonRelease-1>", self.on_scale_release)
 
-        # Hàng 4: điều khiển phát
-        frame_ctrl = tk.Frame(self.root, bg=HMI_BG, height=50)
-        frame_ctrl.pack(fill=tk.X, padx=3, pady=2)
-        frame_ctrl.pack_propagate(False)
-        self._btn(frame_ctrl, "◀◀", "#0284c7", self.prev_track, size=16).pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
-        self.btn_pause = self._btn(frame_ctrl, "❚❚ PAUSE", "#eab308", self.toggle_pause, fg="black", size=13)
+        # Điều khiển phát
+        frame_ctrl = self._row(self.root, 46, padx=4, pady=2)
+        self._btn(frame_ctrl, "◀◀", HMI_CARD, self.prev_track, size=15).pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
+        self.btn_pause = self._btn(frame_ctrl, "❚❚ PAUSE", HMI_AMBER, self.toggle_pause, fg="#111827", size=13)
         self.btn_pause.pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
-        self._btn(frame_ctrl, "■ STOP", "#dc2626", self.stop, size=13).pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
-        self._btn(frame_ctrl, "▶▶", "#0284c7", self.next_track, size=16).pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
+        self._btn(frame_ctrl, "■ STOP", HMI_RED, self.stop, size=13).pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
+        self._btn(frame_ctrl, "▶▶", HMI_CARD, self.next_track, size=15).pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
 
-        # Hàng 5: chế độ
-        frame_mode = tk.Frame(self.root, bg=HMI_BG, height=40)
-        frame_mode.pack(fill=tk.X, padx=3, pady=2)
-        frame_mode.pack_propagate(False)
-        self.btn_video_mode = self._btn(frame_mode, "MÀN", "#0f766e", self.open_mode_panel, size=9)
-        self.btn_video_mode.pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
-        self.btn_scale = self._btn(frame_mode, "SIZE", "#8b5cf6", self.toggle_scale, size=9)
-        self.btn_scale.pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
-        self.btn_text = self._btn(frame_mode, "CHỮ", "#475569", self.toggle_text, size=9)
-        self.btn_text.pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
-        self.btn_loop = self._btn(frame_mode, "LẶP: DS", "#2563eb", self.toggle_loop_mode, size=9)
-        self.btn_loop.pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
-        self._btn(frame_mode, "USB", "#16a34a", self.reload_usb, size=9).pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
+        # Dưới: danh sách bài (trái) + 6 ô chức năng (phải)
+        frame_bottom = tk.Frame(self.root, bg=HMI_BG)
+        frame_bottom.pack(expand=True, fill=tk.BOTH, padx=6, pady=(2, 5))
 
-        # Danh sách bài
-        frame_list = tk.Frame(self.root, bg=HMI_BG)
-        frame_list.pack(expand=True, fill=tk.BOTH, padx=5, pady=(2, 4))
-        scrollbar = tk.Scrollbar(frame_list, width=40, borderwidth=0, troughcolor=HMI_PANEL,
-                                 bg="#475569", activebackground="#38bdf8")
-        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
-        self.listbox = tk.Listbox(frame_list, font=(HMI_FONT, 13), bg=HMI_PANEL, fg="white", bd=0,
-                                  highlightthickness=0, selectbackground="#0284c7", activestyle="none",
-                                  yscrollcommand=scrollbar.set)
-        self.listbox.pack(side=tk.LEFT, expand=True, fill=tk.BOTH)
-        scrollbar.config(command=self.listbox.yview)
+        frame_tiles = tk.Frame(frame_bottom, bg=HMI_BG, width=196)
+        frame_tiles.pack(side=tk.RIGHT, fill=tk.Y, padx=(4, 0))
+        frame_tiles.pack_propagate(False)
+        frame_tiles.grid_propagate(False)
+        for c in range(2): frame_tiles.columnconfigure(c, weight=1, uniform="t")
+        for r in range(3): frame_tiles.rowconfigure(r, weight=1, uniform="t")
+        self.tile_mode = HmiTile(frame_tiles, "MÀN LED", self.open_mode_panel)
+        self.tile_scale = HmiTile(frame_tiles, "CỠ HÌNH", self.toggle_scale)
+        self.tile_text = HmiTile(frame_tiles, "CHỮ VJ", self.open_text_panel)
+        self.tile_loop = HmiTile(frame_tiles, "LẶP", self.toggle_loop_mode)
+        self.tile_usb = HmiTile(frame_tiles, "USB", self.reload_usb)
+        self.tile_qr = HmiTile(frame_tiles, "ĐIỆN THOẠI", self.show_qr_panel)
+        tiles = (self.tile_mode, self.tile_scale, self.tile_text, self.tile_loop, self.tile_usb, self.tile_qr)
+        for i, t in enumerate(tiles):
+            t.grid(row=i // 2, column=i % 2, sticky="nsew", padx=2, pady=2)
+        self.tile_usb.set("NẠP LẠI", "#22c55e")
+        self.tile_qr.set("QR WEB", HMI_ACCENT)
+
+        frame_list = tk.Frame(frame_bottom, bg=HMI_PANEL)
+        frame_list.pack(side=tk.LEFT, expand=True, fill=tk.BOTH)
+        frame_scroll = tk.Frame(frame_list, bg=HMI_PANEL, width=38)
+        frame_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        frame_scroll.pack_propagate(False)
+        self.listbox = tk.Listbox(frame_list, font=(HMI_FONT, 12), bg=HMI_PANEL, fg=HMI_TEXT, bd=0,
+                                  highlightthickness=0, selectbackground="#0e7490", selectforeground="white",
+                                  activestyle="none")
+        self.listbox.pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=(6, 0), pady=3)
+        # Nút cuộn to thay thanh cuộn mảnh (khó kéo bằng ngón tay trên màn 3.5")
+        self._btn(frame_scroll, "▲", HMI_CARD, lambda: self.listbox.yview_scroll(-3, "units"), size=13).pack(
+            expand=True, fill=tk.BOTH, padx=2, pady=(2, 1))
+        self._btn(frame_scroll, "▼", HMI_CARD, lambda: self.listbox.yview_scroll(3, "units"), size=13).pack(
+            expand=True, fill=tk.BOTH, padx=2, pady=(1, 2))
         self.listbox.bind('<<ListboxSelect>>', self.on_listbox_select)
 
     def set_status(self, text, kind="ok"):
@@ -2354,26 +2743,32 @@ class HMIApp:
         self.lbl_status.config(text=text, fg=color)
 
     def highlight_category(self, cat):
-        for c, (b, on_color, off_color) in self.cat_buttons.items():
-            active = (c == cat)
-            b.config(bg=on_color if active else off_color, activebackground=on_color if active else off_color,
-                     fg="white" if active else "#cbd5e1")
+        for c, (b, color) in self.cat_buttons.items():
+            if c == cat:
+                self._set_btn(b, bg=color, fg="white")
+            else:
+                self._set_btn(b, bg=HMI_CARD, fg=color)
 
     def video_mode_label(self):
         if self.video_mode == "portrait_crop":
-            return f"LED {fmt_ratio_part(self.portrait_rw)}:{fmt_ratio_part(self.portrait_rh)}"
+            return f"{fmt_ratio_part(self.portrait_rw)} : {fmt_ratio_part(self.portrait_rh)}"
         if self.video_mode == "crop":
-            return "MÀN: PIP"
-        return "MÀN: TRÀN"
+            return "PIP"
+        return "TRÀN 16:9"
 
     def refresh_toggle_buttons(self):
-        self.btn_video_mode.config(text=self.video_mode_label())
+        mode_color = {"portrait_crop": "#2dd4bf", "crop": "#a78bfa"}.get(self.video_mode, "#38bdf8")
+        self.tile_mode.set(self.video_mode_label(), mode_color)
         _, _, size_text, size_color = SCALE_MODES[self.scale_mode]
-        self.btn_scale.config(text=size_text, bg=size_color, activebackground=size_color)
-        txt_bg = "#16a34a" if self.text_enabled else "#475569"
-        self.btn_text.config(text="CHỮ: BẬT" if self.text_enabled else "CHỮ: TẮT", bg=txt_bg, activebackground=txt_bg)
-        loop_bg = "#a855f7" if self.is_single_loop else "#2563eb"
-        self.btn_loop.config(text="LẶP: 1 BÀI" if self.is_single_loop else "LẶP: DS", bg=loop_bg, activebackground=loop_bg)
+        self.tile_scale.set(size_text.split(": ", 1)[-1], size_color)
+        if not self.text_enabled:
+            txt_label, txt_color = "TẮT", HMI_MUTED
+        elif self.show_mode == "manual":
+            txt_label, txt_color = ("ĐANG VÀO", "#4ade80") if self.text_live == "in" else ("ĐANG RA", "#fbbf24")
+        else:
+            txt_label, txt_color = "BẬT", "#4ade80"
+        self.tile_text.set(txt_label, txt_color)
+        self.tile_loop.set("1 BÀI" if self.is_single_loop else "TẤT CẢ", "#c084fc" if self.is_single_loop else "#60a5fa")
 
     def reload_toggles_from_config(self):
         """Đồng bộ lại nút với led_mapping.json khi cấu hình đổi từ trang web."""
@@ -2386,6 +2781,7 @@ class HMIApp:
         self.portrait_rh = safe_ratio_part(cfg.get('portrait_rh', self.portrait_rh), self.portrait_rh)
         self.text_enabled = cfg.get('text_enabled', 'off') == 'on'
         self.text_auto_fit = cfg.get('text_auto_fit', 'on') != 'off'
+        self.load_text_state(cfg)
         self.scale_mode = clamp(safe_int(cfg.get('scale_mode', self.scale_mode), self.scale_mode), 0, 2)
         self.refresh_toggle_buttons()
 
@@ -2419,6 +2815,112 @@ class HMIApp:
         self.refresh_toggle_buttons()
         self.save_field_later("text_enabled", "on" if self.text_enabled else "off", delay_ms=0)
 
+    # ------------------------------------------------------------------ chữ VJ (bảng CHỮ)
+    def load_text_state(self, cfg):
+        self.show_mode = "manual" if cfg.get("show_mode") == "manual" else "always"
+        self.text_live = "out" if cfg.get("text_live") == "out" else "in"
+        self.text_effect = cfg.get("effect", "static") if cfg.get("effect") in TEXT_EFFECTS else "static"
+        self.list_enabled = cfg.get("list_enabled") == "on"
+        self.list_items = parse_text_list(cfg.get("text_list", ""))
+        self.list_index = safe_int(cfg.get("list_index", 0), 0, lo=0, hi=max(0, len(self.list_items) - 1))
+
+    def write_text_fields(self, updates, recompose=False):
+        try:
+            save_config_fields(updates, recompose=recompose)
+        except Exception as e:
+            logging.error(f"Loi luu chu VJ {updates}: {e}")
+            self.set_status("LỖI LƯU CÀI ĐẶT CHỮ", "error")
+
+    def open_text_panel(self):
+        pop = self._popup()
+        self._header(pop, "CHỮ VJ TRÊN LED")
+
+        r1 = self._row(pop, 44, pady=(6, 3))
+        b_on = self._btn(r1, "", HMI_CARD, lambda: act("onoff"), size=12)
+        b_on.pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
+        b_mode = self._btn(r1, "", HMI_CARD, lambda: act("mode"), size=11)
+        b_mode.pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
+
+        r2 = self._row(pop, 64)
+        b_in = self._btn(r2, "", HMI_CARD, lambda: act("in"), size=18)
+        b_in.pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
+        b_out = self._btn(r2, "", HMI_CARD, lambda: act("out"), size=18)
+        b_out.pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
+
+        r3 = self._row(pop, 54)
+        b_prev = self._btn(r3, "◀ LÙI", HMI_BLUE, lambda: act("prev"), size=12, width=6)
+        b_prev.pack(side=tk.LEFT, fill=tk.Y, padx=2)
+        lbl_name = tk.Label(r3, font=(HMI_FONT, 11, "bold"), bg=HMI_PANEL, fg=HMI_TEXT, wraplength=250, justify=tk.CENTER)
+        lbl_name.pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
+        b_next = self._btn(r3, "TIẾP ▶", HMI_BLUE, lambda: act("next"), size=12, width=6)
+        b_next.pack(side=tk.LEFT, fill=tk.Y, padx=2)
+
+        r4 = self._row(pop, 46)
+        b_ef_prev = self._btn(r4, "◀", HMI_CARD, lambda: act("ef-"), size=14, width=3)
+        b_ef_prev.pack(side=tk.LEFT, fill=tk.Y, padx=2)
+        ef_box = tk.Frame(r4, bg=HMI_PANEL)
+        ef_box.pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
+        tk.Label(ef_box, text="HIỆU ỨNG", font=(HMI_FONT, 7, "bold"), bg=HMI_PANEL, fg=HMI_MUTED).pack(pady=(3, 0))
+        lbl_ef = tk.Label(ef_box, font=(HMI_FONT, 12, "bold"), bg=HMI_PANEL, fg="#fcd34d")
+        lbl_ef.pack()
+        b_ef_next = self._btn(r4, "▶", HMI_CARD, lambda: act("ef+"), size=14, width=3)
+        b_ef_next.pack(side=tk.LEFT, fill=tk.Y, padx=2)
+
+        def paint():
+            self._set_btn(b_on, text="● CHỮ: BẬT" if self.text_enabled else "○ CHỮ: TẮT",
+                          bg=HMI_GREEN if self.text_enabled else HMI_CARD,
+                          fg="white" if self.text_enabled else HMI_MUTED)
+            manual = self.show_mode == "manual"
+            self._set_btn(b_mode, text="HIỆN: BẤM VÀO / RA" if manual else "HIỆN: LUÔN HIỆN",
+                          bg=HMI_VIOLET if manual else HMI_CARD, fg="white" if manual else HMI_TEXT)
+            st = tk.NORMAL if manual else tk.DISABLED
+            live_in = self.text_live == "in"
+            b_in.config(state=st)
+            b_out.config(state=st)
+            self._set_btn(b_in, text="▶  VÀO" + ("  ●" if manual and live_in else ""),
+                          bg=HMI_GREEN if (manual and live_in) else ("#14532d" if manual else HMI_PANEL), fg="white")
+            self._set_btn(b_out, text="■  RA" + ("  ●" if manual and not live_in else ""),
+                          bg="#d97706" if (manual and not live_in) else ("#5a2a06" if manual else HMI_PANEL), fg="white")
+            if self.list_enabled and self.list_items:
+                lst = tk.NORMAL
+                lbl_name.config(text=f"{self.list_index + 1}/{len(self.list_items)}   {self.list_items[self.list_index]}", fg=HMI_TEXT)
+            else:
+                lst = tk.DISABLED
+                lbl_name.config(text="Danh sách tên đang tắt\n(bật và nhập tên trên web)", fg=HMI_MUTED)
+            b_prev.config(state=lst, bg=HMI_BLUE if lst == tk.NORMAL else HMI_PANEL)
+            b_next.config(state=lst, bg=HMI_BLUE if lst == tk.NORMAL else HMI_PANEL)
+            lbl_ef.config(text=TEXT_EFFECT_NAMES.get(self.text_effect, self.text_effect))
+
+        def act(what):
+            if what == "onoff":
+                self.text_enabled = not self.text_enabled
+                self.write_text_fields({"text_enabled": "on" if self.text_enabled else "off"})
+            elif what == "mode":
+                self.show_mode = "always" if self.show_mode == "manual" else "manual"
+                # vừa chuyển sang bấm tay thì để chữ ở trạng thái RA, chờ bấm VÀO
+                self.text_live = "out" if self.show_mode == "manual" else "in"
+                self.write_text_fields({"show_mode": self.show_mode, "text_live": self.text_live})
+            elif what in ("in", "out"):
+                self.text_live = what
+                fields = {"text_live": what}
+                if what == "in" and not self.text_enabled:
+                    self.text_enabled = True  # bấm VÀO mà chữ đang tắt thì bật luôn
+                    fields["text_enabled"] = "on"
+                self.write_text_fields(fields)
+            elif what in ("prev", "next") and self.list_items:
+                n = len(self.list_items)
+                self.list_index = (self.list_index + (1 if what == "next" else -1)) % n
+                self.write_text_fields({"list_index": self.list_index}, recompose=True)
+            elif what in ("ef-", "ef+"):
+                i = TEXT_EFFECTS.index(self.text_effect) if self.text_effect in TEXT_EFFECTS else 0
+                self.text_effect = TEXT_EFFECTS[(i + (1 if what == "ef+" else -1)) % len(TEXT_EFFECTS)]
+                self.save_field_later("effect", self.text_effect, delay_ms=400)
+            self.refresh_toggle_buttons()
+            paint()
+
+        paint()
+        return pop
+
     def toggle_loop_mode(self):
         self.is_single_loop = not self.is_single_loop
         self.refresh_toggle_buttons()
@@ -2439,93 +2941,90 @@ class HMIApp:
         self.save_field_later("portrait_rh", self.portrait_rh)
 
     def open_mode_panel(self):
-        pop = tk.Toplevel(self.root)
-        pop.geometry("480x320+0+0")
-        pop.configure(bg=HMI_BG)
-        pop.config(cursor="none")
-        pop.transient(self.root)
-        pop.grab_set()
+        pop = self._popup()
+        self._header(pop, "CHẾ ĐỘ HIỂN THỊ RA LED")
 
-        head = tk.Frame(pop, bg=HMI_PANEL, height=36)
-        head.pack(fill=tk.X)
-        head.pack_propagate(False)
-        tk.Label(head, text="CHẾ ĐỘ HIỂN THỊ RA LED", font=(HMI_FONT, 12, "bold"), bg=HMI_PANEL, fg="#38bdf8").pack(side=tk.LEFT, padx=8)
-        self._btn(head, "XONG ✓", "#16a34a", pop.destroy, size=11, padx=14).pack(side=tk.RIGHT, fill=tk.Y)
-
+        seg = self._row(pop, 48, pady=(6, 2))
         mode_buttons = {}
-        rows = tk.Frame(pop, bg=HMI_BG)
-        rows.pack(fill=tk.X, padx=6, pady=4)
-
-        def paint():
-            for m, b in mode_buttons.items():
-                on = (m == self.video_mode)
-                b.config(bg="#0d9488" if on else "#1f2937", activebackground="#0d9488" if on else "#1f2937",
-                         fg="white" if on else "#94a3b8")
-            ratio_labels["rw"].config(text=fmt_ratio_part(self.portrait_rw))
-            ratio_labels["rh"].config(text=fmt_ratio_part(self.portrait_rh))
-            state = tk.NORMAL if self.video_mode == "portrait_crop" else tk.DISABLED
-            for w in ratio_widgets: w.config(state=state)
-
-        def pick(m):
-            self.set_video_mode(m)
-            paint()
-
-        for m, name, hint in HMI_VIDEO_MODES:
-            b = self._btn(rows, f"{name}\n{hint}", "#1f2937", lambda mm=m: pick(mm), size=10, justify=tk.LEFT, anchor="w", padx=10)
-            b.config(font=(HMI_FONT, 10, "bold"))
-            b.pack(fill=tk.X, pady=2, ipady=2)
+        for m, name, _hint in HMI_VIDEO_MODES:
+            b = self._btn(seg, name, HMI_CARD, lambda mm=m: pick(mm), size=10)
+            b.pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
             mode_buttons[m] = b
+        lbl_hint = tk.Label(pop, font=(HMI_FONT, 9, "bold"), bg=HMI_BG, fg=HMI_MUTED, anchor="w")
+        lbl_hint.pack(fill=tk.X, padx=10, pady=(0, 2))
 
-        # Tỉ lệ màn dọc: −/+ từng vế, khỏi gõ phím số
-        ratio = tk.Frame(pop, bg=HMI_BG)
-        ratio.pack(fill=tk.X, padx=6, pady=(4, 2))
-        tk.Label(ratio, text="Tỉ lệ\nR : C", font=(HMI_FONT, 9, "bold"), bg=HMI_BG, fg="#94a3b8", justify=tk.LEFT).pack(side=tk.LEFT, padx=(2, 4))
+        # Tỉ lệ màn LED: −/+ từng vế, khỏi gõ phím số
+        card = tk.Frame(pop, bg=HMI_PANEL)
+        card.pack(fill=tk.X, padx=6, pady=2)
+        lbl_ratio_cap = tk.Label(card, text="TỈ LỆ MÀN LED   rộng : cao  (vd 3 × 2,5 m)", font=(HMI_FONT, 8, "bold"),
+                                 bg=HMI_PANEL, fg=HMI_MUTED, anchor="w")
+        lbl_ratio_cap.pack(fill=tk.X, padx=8, pady=(3, 0))
+        ratio = tk.Frame(card, bg=HMI_PANEL, height=48)
+        ratio.pack(fill=tk.X, padx=4, pady=(0, 5))
+        ratio.pack_propagate(False)
+
+        ratio_widgets = []
+        pm_buttons = []
+        ratio_labels = {}
 
         def step(d_rw=0.0, d_rh=0.0, rw=None, rh=None):
             self.change_portrait_ratio(rw=rw, rh=rh, d_rw=d_rw, d_rh=d_rh)
             paint()
 
-        ratio_widgets = []
-        ratio_labels = {}
-
         def add_part(key, d_key):
             # [−] số [+] cho từng vế, bấm −/+ ngay cạnh con số nó đổi
-            b = self._btn(ratio, "−", "#0284c7", lambda: step(**{d_key: -0.5}), size=16, width=2)
-            b.pack(side=tk.LEFT, padx=2, fill=tk.Y); ratio_widgets.append(b)
-            lbl = tk.Label(ratio, font=(HMI_FONT, 17, "bold"), bg=HMI_BG, fg="white", width=3)
-            lbl.pack(side=tk.LEFT)
+            b = self._btn(ratio, "−", HMI_BLUE, lambda: step(**{d_key: -0.5}), size=17, width=2)
+            b.pack(side=tk.LEFT, padx=2, fill=tk.Y); ratio_widgets.append(b); pm_buttons.append(b)
+            lbl = tk.Label(ratio, font=(HMI_FONT, 18, "bold"), bg=HMI_PANEL, fg="white", width=3)
+            lbl.pack(side=tk.LEFT, expand=True)
             ratio_labels[key] = lbl
-            b = self._btn(ratio, "+", "#0284c7", lambda: step(**{d_key: 0.5}), size=16, width=2)
-            b.pack(side=tk.LEFT, padx=2, fill=tk.Y); ratio_widgets.append(b)
+            b = self._btn(ratio, "+", HMI_BLUE, lambda: step(**{d_key: 0.5}), size=17, width=2)
+            b.pack(side=tk.LEFT, padx=2, fill=tk.Y); ratio_widgets.append(b); pm_buttons.append(b)
 
         add_part("rw", "d_rw")
-        tk.Label(ratio, text=":", font=(HMI_FONT, 17, "bold"), bg=HMI_BG, fg="#94a3b8").pack(side=tk.LEFT, padx=2)
+        tk.Label(ratio, text=":", font=(HMI_FONT, 18, "bold"), bg=HMI_PANEL, fg=HMI_MUTED).pack(side=tk.LEFT, padx=2)
         add_part("rh", "d_rh")
 
-        presets = tk.Frame(pop, bg=HMI_BG)
-        presets.pack(fill=tk.X, padx=6, pady=(2, 4))
+        presets = self._row(pop, 36, pady=2)
         for rw, rh in PORTRAIT_PRESETS:
-            b = self._btn(presets, f"{rw}:{rh}" if (rw, rh) == (9, 16) else f"{rw}×{rh}", "#334155", lambda a=rw, c=rh: step(rw=a, rh=c), size=11)
-            b.pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2, ipady=4); ratio_widgets.append(b)
+            b = self._btn(presets, f"{rw}:{rh}" if (rw, rh) == (9, 16) else f"{rw}×{rh}", HMI_CARD,
+                          lambda a=rw, c=rh: step(rw=a, rh=c), size=11)
+            b.pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2); ratio_widgets.append(b)
 
         # Tự bù độ rộng chữ VJ theo tỉ lệ LED (tắt thì chỉnh tay trên web)
-        btn_fit = self._btn(pop, "", "#334155", lambda: toggle_fit(), size=10)
-        btn_fit.pack(fill=tk.X, padx=8, pady=(2, 4), ipady=3)
+        fit_row = self._row(pop, 36, pady=(3, 4))
+        btn_fit = self._btn(fit_row, "", HMI_CARD, lambda: toggle_fit(), size=10)
+        btn_fit.pack(expand=True, fill=tk.BOTH, padx=2)
         ratio_widgets.append(btn_fit)
+
+        def pick(m):
+            self.set_video_mode(m)
+            paint()
 
         def toggle_fit():
             self.text_auto_fit = not self.text_auto_fit
             self.save_field_later("text_auto_fit", "on" if self.text_auto_fit else "off", delay_ms=0)
             paint()
 
-        _paint_modes = paint
-
         def paint():
-            _paint_modes()
-            fit_bg = "#16a34a" if self.text_auto_fit else "#475569"
-            btn_fit.config(text="CHỮ VJ: TỰ BÙ THEO TỈ LỆ LED" if self.text_auto_fit else "CHỮ VJ: CHỈNH TAY (tự bù đang tắt)",
-                           bg=fit_bg, activebackground=fit_bg)
+            for m, b in mode_buttons.items():
+                on = (m == self.video_mode)
+                self._set_btn(b, bg="#0d9488" if on else HMI_CARD, fg="white" if on else HMI_MUTED)
+            lbl_hint.config(text=next(h for m, _n, h in HMI_VIDEO_MODES if m == self.video_mode))
+            ratio_labels["rw"].config(text=fmt_ratio_part(self.portrait_rw))
+            ratio_labels["rh"].config(text=fmt_ratio_part(self.portrait_rh))
+            active = self.video_mode == "portrait_crop"
+            for w in ratio_widgets: w.config(state=tk.NORMAL if active else tk.DISABLED)
+            for lbl in ratio_labels.values(): lbl.config(fg="white" if active else HMI_DIM)
+            for b in pm_buttons: self._set_btn(b, bg=HMI_BLUE if active else HMI_CARD)
+            lbl_ratio_cap.config(text="TỈ LỆ MÀN LED   rộng : cao  (vd 3 × 2,5 m)" if active
+                                 else "TỈ LỆ MÀN LED — chọn THEO TỈ LỆ MÀN LED để chỉnh")
+            self._set_btn(btn_fit,
+                          text="✓ CHỮ VJ TỰ BÙ THEO TỈ LỆ LED" if self.text_auto_fit else "CHỮ VJ: CHỈNH TAY (tự bù đang tắt)",
+                          bg=HMI_GREEN if self.text_auto_fit and active else HMI_CARD,
+                          fg="white" if self.text_auto_fit else HMI_MUTED)
         paint()
+        return pop
 
     # ------------------------------------------------------------------ phát / USB
     def reload_usb(self):
@@ -2562,7 +3061,7 @@ class HMIApp:
 
     def play_category(self, cat):
         if not self.current_usb_path: self.current_usb_path = find_usb_path()
-        name = next((t for t, _, _, c in HMI_CATEGORIES if c == cat), cat)
+        name = next((t for t, _, c in HMI_CATEGORIES if c == cat), cat)
         media_files = get_media_files_from_folder(self.current_usb_path, cat, include_images=True)
         if not media_files:
             self.set_status(f"MỤC '{name}' TRỐNG / KHÔNG CÓ USB", "error")
@@ -2614,9 +3113,9 @@ class HMIApp:
 
     def update_pause_button(self):
         if self.is_paused:
-            self.btn_pause.config(text="▶ PLAY", bg="#22c55e", activebackground="#22c55e", fg="white", activeforeground="white")
+            self._set_btn(self.btn_pause, text="▶ PLAY", bg=HMI_GREEN, fg="white")
         else:
-            self.btn_pause.config(text="❚❚ PAUSE", bg="#eab308", activebackground="#eab308", fg="black", activeforeground="black")
+            self._set_btn(self.btn_pause, text="❚❚ PAUSE", bg=HMI_AMBER, fg="#111827")
 
     def toggle_pause(self):
         if not self.current_videos_list: return  # đang ở ảnh nền: pause không có ý nghĩa
@@ -2626,7 +3125,7 @@ class HMIApp:
         if self.is_paused:
             self.set_status("❚❚ TẠM DỪNG", "pause")
         else:
-            name = next((t for t, _, _, c in HMI_CATEGORIES if c == self.current_folder), self.current_folder or "")
+            name = next((t for t, _, c in HMI_CATEGORIES if c == self.current_folder), self.current_folder or "")
             self.set_status(f"▶ ĐANG PHÁT: {name}", "ok")
 
     # ------------------------------------------------------------------ cài đặt
@@ -2654,7 +3153,7 @@ class HMIApp:
         new_vol = int(clamp(current + delta, 0, 100))
         self.player.send_cmd(["set_property", "volume", new_vol])
         if label is not None:
-            label.config(text=f"🔊 Âm lượng: {new_vol}%")
+            label.config(text=f"{new_vol}%")
 
     def show_performance(self, parent, button, result_label):
         button.config(state=tk.DISABLED, text="Đang đo...")
@@ -2689,20 +3188,9 @@ class HMIApp:
             ip = get_local_ip()
         url = web_url_for_ip(ip) if ip and ip != "N/A" else None
 
-        pop = tk.Toplevel(self.root)
-        pop.geometry("480x320+0+0")
-        pop.configure(bg=HMI_BG)
-        pop.config(cursor="none")
-        pop.transient(self.root)
-        try: pop.grab_set()
-        except tk.TclError: pass  # có thể đang có cửa sổ khác giữ grab (vd Cài đặt)
-
-        head = tk.Frame(pop, bg=HMI_PANEL, height=36)
-        head.pack(fill=tk.X)
-        head.pack_propagate(False)
+        pop = self._popup()
         title = "QUÉT ĐỂ KẾT NỐI & CHỈNH" if with_wifi else "QUÉT ĐỂ MỞ TRANG CHỈNH"
-        tk.Label(head, text=title, font=(HMI_FONT, 12, "bold"), bg=HMI_PANEL, fg="#38bdf8").pack(side=tk.LEFT, padx=8)
-        self._btn(head, "ĐÓNG ✕", "#ef4444", pop.destroy, size=11, padx=14).pack(side=tk.RIGHT, fill=tk.Y)
+        self._header(pop, title, "ĐÓNG ✕", HMI_CARD)
 
         body = tk.Frame(pop, bg=HMI_BG)
         body.pack(expand=True, fill=tk.BOTH, pady=4)
@@ -2710,7 +3198,7 @@ class HMIApp:
         def column(parent, step_text, payload, lines, qr_size):
             col = tk.Frame(parent, bg=HMI_BG)
             col.pack(side=tk.LEFT, expand=True, fill=tk.BOTH)
-            tk.Label(col, text=step_text, font=(HMI_FONT, 10, "bold"), bg=HMI_BG, fg="#fbbf24").pack()
+            tk.Label(col, text=step_text, font=(HMI_FONT, 10, "bold"), bg=HMI_BG, fg=HMI_ACCENT).pack()
             c = tk.Canvas(col)
             draw_qr(c, payload, qr_size)
             c.pack(pady=2)
@@ -2719,11 +3207,11 @@ class HMIApp:
 
         if with_wifi:
             column(body, "① Quét vào Wi-Fi", wifi_qr_payload(WIFI_AP_SSID, WIFI_AP_PASSWORD),
-                   [(f"Wi-Fi: {WIFI_AP_SSID}", "white"), (f"Mật khẩu: {WIFI_AP_PASSWORD}", "#cbd5e1")], 170)
+                   [(f"Wi-Fi: {WIFI_AP_SSID}", HMI_TEXT), (f"Mật khẩu: {WIFI_AP_PASSWORD}", HMI_MUTED)], 170)
             if url:
-                column(body, "② Quét mở trang chỉnh", url, [(url, "white"), ("(sau khi đã vào Wi-Fi)", "#94a3b8")], 170)
+                column(body, "② Quét mở trang chỉnh", url, [(url, HMI_TEXT), ("(sau khi đã vào Wi-Fi)", HMI_MUTED)], 170)
         elif url:
-            column(body, "Điện thoại cùng mạng với máy phát", url, [(url, "white")], 200)
+            column(body, "Điện thoại cùng mạng với máy phát", url, [(url, HMI_TEXT)], 200)
         else:
             tk.Label(body, text="Chưa có mạng.\nBật Wi-Fi dự phòng để điện thoại kết nối.", font=(HMI_FONT, 13, "bold"),
                      bg=HMI_BG, fg="#f87171", justify=tk.CENTER).pack(expand=True)
@@ -2736,6 +3224,7 @@ class HMIApp:
 
             self._btn(body, "📡 BẬT WI-FI DỰ PHÒNG", "#0d9488", turn_on_ap, size=14).pack(
                 fill=tk.X, padx=40, pady=(0, 18), ipady=12)
+        return pop
 
     def big_dialog(self, parent, title, text, color, buttons):
         """Hộp thoại phủ kín 480x320, nút to dễ chạm (messagebox mặc định nút bé tí trên LCD 3.5").
@@ -2747,11 +3236,14 @@ class HMIApp:
         dlg.transient(parent)
         try: dlg.grab_set()
         except tk.TclError: pass
-        tk.Label(dlg, text=title, font=(HMI_FONT, 16, "bold"), bg=HMI_BG, fg=color).pack(pady=(26, 8))
-        tk.Label(dlg, text=text, font=(HMI_FONT, 11, "bold"), bg=HMI_BG, fg="#cbd5e1",
-                 justify=tk.CENTER, wraplength=440).pack(expand=True, fill=tk.BOTH, padx=12)
-        row = tk.Frame(dlg, bg=HMI_BG, height=78)
-        row.pack(fill=tk.X, padx=8, pady=8)
+        tk.Frame(dlg, bg=color, height=6).pack(fill=tk.X)
+        card = tk.Frame(dlg, bg=HMI_PANEL)
+        card.pack(expand=True, fill=tk.BOTH, padx=10, pady=(10, 4))
+        tk.Label(card, text=title, font=(HMI_FONT, 16, "bold"), bg=HMI_PANEL, fg=color).pack(pady=(20, 6))
+        tk.Label(card, text=text, font=(HMI_FONT, 11, "bold"), bg=HMI_PANEL, fg="#cbd5e1",
+                 justify=tk.CENTER, wraplength=430).pack(expand=True, fill=tk.BOTH, padx=12)
+        row = tk.Frame(dlg, bg=HMI_BG, height=76)
+        row.pack(fill=tk.X, padx=8, pady=(4, 8))
         row.pack_propagate(False)
 
         def run(fn):
@@ -2774,68 +3266,62 @@ class HMIApp:
         label = "KHỞI ĐỘNG LẠI" if action == "reboot" else "TẮT MÁY"
         title = "KHỞI ĐỘNG LẠI MÁY PHÁT?" if action == "reboot" else "TẮT MÁY PHÁT?"
         self.big_dialog(parent, title, "Màn LED sẽ mất hình cho tới khi máy chạy lại.", "#fbbf24",
-                        [("HUỶ", "#475569", None),
+                        [("HUỶ", HMI_CARD, None),
                          (label, "#ca8a04" if action == "reboot" else "#b91c1c", lambda: os.system(action))])
 
     def open_settings(self):
-        pop = tk.Toplevel(self.root)
-        pop.geometry("480x320+0+0")
+        pop = self._popup()
         pop.title("Settings")
-        pop.configure(bg=HMI_PANEL)
-        pop.config(cursor="none")
-        pop.transient(self.root)
-        pop.grab_set()
-
-        head = tk.Frame(pop, bg="#0f172a", height=36)
-        head.pack(fill=tk.X)
-        head.pack_propagate(False)
-        tk.Label(head, text="⚙ CÀI ĐẶT HỆ THỐNG", font=(HMI_FONT, 12, "bold"), bg="#0f172a", fg="#38bdf8").pack(side=tk.LEFT, padx=8)
-        self._btn(head, "ĐÓNG ✕", "#ef4444", pop.destroy, size=11, padx=14).pack(side=tk.RIGHT, fill=tk.Y)
+        self._header(pop, "⚙ CÀI ĐẶT HỆ THỐNG", "ĐÓNG ✕", HMI_CARD)
 
         net = get_network_info()
         wifi_mode = get_wifi_mode()
         wifi_status_text = {"ap": "Đang phát Wi-Fi dự phòng (AP)", "client": "Đang kết nối mạng bình thường"}.get(wifi_mode, "Không xác định")
-        wifi_status_color = {"ap": "#10b981", "client": "#22c55e"}.get(wifi_mode, "#94a3b8")
+        wifi_status_color = {"ap": "#2dd4bf", "client": "#4ade80"}.get(wifi_mode, HMI_MUTED)
 
-        frame_net = tk.Frame(pop, bg="#0f172a")
-        frame_net.pack(fill=tk.X, padx=8, pady=(6, 4))
-        frame_ip = tk.Frame(frame_net, bg="#0f172a")
-        frame_ip.pack(fill=tk.X, padx=8, pady=(4, 0))
-        tk.Label(frame_ip, text=f"IP: {net['ip']}", font=(HMI_FONT, 12, "bold"), bg="#0f172a", fg="#22c55e").pack(side=tk.LEFT)
-        performance_result = tk.Label(frame_ip, text="", font=(HMI_FONT, 8, "bold"), bg="#0f172a", fg="#cbd5e1")
+        # Thẻ mạng
+        frame_net = tk.Frame(pop, bg=HMI_PANEL)
+        frame_net.pack(fill=tk.X, padx=6, pady=(6, 3))
+        frame_ip = tk.Frame(frame_net, bg=HMI_PANEL)
+        frame_ip.pack(fill=tk.X, padx=8, pady=(5, 0))
+        tk.Label(frame_ip, text="IP", font=(HMI_FONT, 8, "bold"), bg=HMI_PANEL, fg=HMI_MUTED).pack(side=tk.LEFT, padx=(0, 6))
+        tk.Label(frame_ip, text=net['ip'], font=(HMI_FONT, 13, "bold"), bg=HMI_PANEL, fg=HMI_ACCENT).pack(side=tk.LEFT)
+        performance_result = tk.Label(frame_ip, text="", font=(HMI_FONT, 8, "bold"), bg=HMI_PANEL, fg="#cbd5e1")
         performance_result.pack(side=tk.LEFT, padx=5)
-        performance_button = self._btn(frame_ip, "FPS/CPU", "#2563eb", lambda: self.show_performance(pop, performance_button, performance_result), size=9, padx=8)
-        performance_button.pack(side=tk.RIGHT, ipady=2)
-        tk.Label(frame_net, text=f"Máy: {net['hostname']}  •  Wi-Fi: {net['ssid'] or 'Không dùng'}", font=(HMI_FONT, 9), bg="#0f172a", fg="#94a3b8", anchor="w").pack(fill=tk.X, padx=8)
-        tk.Label(frame_net, text=f"Trạng thái: {wifi_status_text}", font=(HMI_FONT, 9, "bold"), bg="#0f172a", fg=wifi_status_color, anchor="w").pack(fill=tk.X, padx=8, pady=(0, 4))
+        performance_button = self._btn(frame_ip, "FPS/CPU", HMI_CARD, lambda: self.show_performance(pop, performance_button, performance_result), size=9, padx=10)
+        performance_button.pack(side=tk.RIGHT, ipady=3)
+        tk.Label(frame_net, text=f"Máy: {net['hostname']}   •   Wi-Fi: {net['ssid'] or 'Không dùng'}", font=(HMI_FONT, 9), bg=HMI_PANEL, fg=HMI_MUTED, anchor="w").pack(fill=tk.X, padx=8)
+        tk.Label(frame_net, text=f"● {wifi_status_text}", font=(HMI_FONT, 9, "bold"), bg=HMI_PANEL, fg=wifi_status_color, anchor="w").pack(fill=tk.X, padx=8, pady=(0, 5))
 
+        # Âm lượng: số to bên trái, 4 nút bên phải
         current_vol = get_volume()
         if current_vol is None: current_vol = 100
-        frame_vol = tk.Frame(pop, bg="#0f172a")
-        frame_vol.pack(fill=tk.X, padx=8, pady=(0, 4))
-        vol_label = tk.Label(frame_vol, text=f"🔊 Âm lượng: {current_vol}%", font=(HMI_FONT, 12, "bold"), bg="#0f172a", fg="#22c55e")
-        vol_label.pack(pady=(4, 2))
-        vol_btn_row = tk.Frame(frame_vol, bg="#0f172a", height=40)
-        vol_btn_row.pack(fill=tk.X, padx=8, pady=(0, 6))
-        vol_btn_row.pack_propagate(False)
+        frame_vol = tk.Frame(pop, bg=HMI_PANEL, height=50)
+        frame_vol.pack(fill=tk.X, padx=6, pady=3)
+        frame_vol.pack_propagate(False)
+        vol_box = tk.Frame(frame_vol, bg=HMI_PANEL, width=104)
+        vol_box.pack(side=tk.LEFT, fill=tk.Y)
+        vol_box.pack_propagate(False)
+        tk.Label(vol_box, text="ÂM LƯỢNG", font=(HMI_FONT, 7, "bold"), bg=HMI_PANEL, fg=HMI_MUTED).pack(pady=(5, 0))
+        vol_label = tk.Label(vol_box, text=f"{current_vol}%", font=(HMI_FONT, 14, "bold"), bg=HMI_PANEL, fg="#4ade80")
+        vol_label.pack()
+
         for delta, label in [(-10, "−10"), (-5, "−5"), (5, "+5"), (10, "+10")]:
-            self._btn(vol_btn_row, label, "#475569", lambda d=delta: self.adjust_volume(d, vol_label), size=12).pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
+            self._btn(frame_vol, label, HMI_CARD, lambda d=delta: self.adjust_volume(d, vol_label), size=12).pack(
+                side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2, pady=5)
 
         def open_after_close(fn):
             pop.destroy()  # đóng Cài đặt trước để màn QR nhận chạm (tránh 2 cửa sổ cùng giữ grab)
             self.root.after(50, fn)
 
-        frame_sys = tk.Frame(pop, bg=HMI_PANEL, height=40)
-        frame_sys.pack(fill=tk.X, padx=8, pady=(3, 2))
-        frame_sys.pack_propagate(False)
-        self._btn(frame_sys, "📡 Bật Wi-Fi dự phòng + QR", "#10b981", lambda: open_after_close(self.enable_wifi_hotspot), size=10).pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
-        self._btn(frame_sys, "▦ QR trang chỉnh", "#2563eb", lambda: open_after_close(self.show_qr_panel), size=10).pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
-        frame_pwr = tk.Frame(pop, bg=HMI_PANEL, height=38)
-        frame_pwr.pack(fill=tk.X, padx=8, pady=(2, 2))
-        frame_pwr.pack_propagate(False)
-        self._btn(frame_pwr, "Khởi động lại", "#ca8a04", lambda: self.confirm_power(pop, "reboot"), size=10).pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
-        self._btn(frame_pwr, "Tắt máy", "#b91c1c", lambda: self.confirm_power(pop, "poweroff"), size=10).pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
-        tk.Label(pop, text=f"HaiTuEvent.com  •  v{APP_VERSION}", font=(HMI_FONT, 8), bg=HMI_PANEL, fg="#64748b").pack(side=tk.BOTTOM, pady=3)
+        frame_sys = self._row(pop, 44, pady=3)
+        self._btn(frame_sys, "📡 Wi-Fi dự phòng + QR", "#0d9488", lambda: open_after_close(self.enable_wifi_hotspot), size=10).pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
+        self._btn(frame_sys, "▦ QR trang chỉnh", HMI_BLUE, lambda: open_after_close(self.show_qr_panel), size=10).pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
+        frame_pwr = self._row(pop, 40, pady=3)
+        self._btn(frame_pwr, "↻ Khởi động lại", HMI_CARD, lambda: self.confirm_power(pop, "reboot"), fg="#fbbf24", size=10).pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
+        self._btn(frame_pwr, "⏻ Tắt máy", HMI_CARD, lambda: self.confirm_power(pop, "poweroff"), fg="#f87171", size=10).pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
+        tk.Label(pop, text=f"HaiTuEvent.com  •  v{APP_VERSION}", font=(HMI_FONT, 8), bg=HMI_BG, fg=HMI_DIM).pack(side=tk.BOTTOM, pady=3)
+        return pop
 
     # ------------------------------------------------------------------ cập nhật định kỳ
     def format_time(self, seconds):

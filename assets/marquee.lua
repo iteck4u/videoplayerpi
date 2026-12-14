@@ -51,8 +51,13 @@ local data = {
     pos_v = "bottom", pos_h = "center", pos_margin = 80, fade = "on",
     pos_mode = "anchor", text_pos_x = 960, text_pos_y = 1000,
     text_x1 = 0, text_y1 = 0, text_x2 = 1920, text_y2 = 1080,
-    text_scale_x = 100, text_scale_y = 100, text_auto_fit = "on"
+    text_scale_x = 100, text_scale_y = 100, text_auto_fit = "on",
+    chase_width = 2, show_mode = "always", text_live = "in"
 }
+-- Mốc thời gian bấm VÀO/RA (chế độ hiện chữ bằng tay) và lần vẽ gần nhất của hiệu ứng nặng.
+local live_change_time = -100
+local loaded_once = false
+local last_heavy_draw = 0
 local current_raw = ""
 local applied_mapping_key = nil
 local last_mapping_error = nil
@@ -404,6 +409,10 @@ local function rainbow_outline_color()
 end
 
 local function apply_border_style(ass_line, outline_bgr, text_bgr)
+    if text_bgr then
+        -- Bố cục nhiều dòng ghi màu chung ở từng dòng: đổi luôn các chỗ đó sang màu cầu vồng.
+        ass_line = ass_line:gsub("\\c" .. hex_to_ass_bgr(data.color), "\\c" .. text_bgr)
+    end
     local tags = text_bgr and ("\\c" .. text_bgr) or ""
     if data.border == "rainbow_outline" then
         tags = tags .. "\\bord4\\3c" .. outline_bgr
@@ -452,6 +461,96 @@ local function inject_fade(ass_line)
     return ass_line:sub(1, header_end - 1) .. tag .. ass_line:sub(header_end)
 end
 
+-- ---------------------------------------------------------------------------------------
+-- CHỮ VJ v2.1: chase sáng từng chữ, giải mã chữ, VÀO/GIỮ/RA bấm tay, tiêu đề + tên.
+-- Mọi hiệu ứng mới chỉ đổi chuỗi ASS khi THẬT SỰ có thay đổi (bước chase, bước giải mã),
+-- nên set_osd_ass_if_changed bỏ qua phần lớn khung hình — nhẹ cho Pi 4.
+-- ---------------------------------------------------------------------------------------
+local LIVE_IN_DUR, LIVE_OUT_DUR, LIVE_RISE = 0.6, 0.4, 40
+local DECODE_POOL = { "A","B","C","D","E","F","G","H","K","M","N","P","R","S","T","X","Y","Z",
+                      "0","1","2","3","4","5","6","7","8","9","#","$","%","&","@","?" }
+
+local function ass_char(ch)
+    if ch == "\\" then return "\\\\" end
+    if ch == "{" then return "｛" end
+    if ch == "}" then return "｝" end
+    if ch == " " then return "\\h" end
+    return ch
+end
+
+-- Các dòng chữ đã dựng sẵn từ Python (bố cục tiêu đề + tên, tên đang chọn trong danh sách).
+-- Cấu hình cũ chưa có text_lines thì lấy text_raw, 1 dòng.
+local function text_lines()
+    if type(data.text_lines) == "table" and #data.text_lines > 0 then return data.text_lines end
+    return { { t = data.display_text or data.text_raw or "", fs = tonumber(data.size) or 80, c = "" } }
+end
+
+local function display_text()
+    return data.display_text or data.text_raw or ""
+end
+
+local function hash01(a, b)
+    local x = math.sin(a * 12.9898 + b * 78.233) * 43758.5453
+    return x - math.floor(x)
+end
+
+-- Độ hiện (0..1) và độ nâng chữ khi VÀO/RA. Chế độ "luôn hiện" thì luôn 1.
+local function live_visibility(now)
+    if data.show_mode ~= "manual" then return 1, 0 end
+    local e = now - live_change_time
+    if data.text_live == "out" then
+        if e >= LIVE_OUT_DUR then return 0, 0 end
+        return 1 - math.max(0, e) / LIVE_OUT_DUR, 0
+    end
+    if e >= LIVE_IN_DUR then return 1, 0 end
+    local p = math.max(0, e) / LIVE_IN_DUR
+    local eased = 1 - (1 - p) ^ 3
+    return eased, (1 - eased) * LIVE_RISE
+end
+
+local function mix_alpha(a, vis)
+    -- a: 0 (đặc) .. 255 (trong suốt); vis: 0..1 độ hiện chung
+    return math.floor(255 - (255 - a) * vis + 0.5)
+end
+
+-- Dựng 1 event nhiều dòng, mỗi ký tự có thể có alpha / ký tự thay riêng.
+-- char_fn(k, ch) -> (alpha 0..255, ký tự hiển thị); k đếm ký tự không phải khoảng trắng.
+local function build_char_event(header, vis, char_fn)
+    local parts = {}
+    local k = 0
+    for li, line in ipairs(text_lines()) do
+        if li > 1 then parts[#parts + 1] = "\\N" end
+        local ctag = "\\c" .. ((line.c and line.c ~= "") and line.c or hex_to_ass_bgr(data.color))
+        parts[#parts + 1] = string.format("{\\fs%d%s}", tonumber(line.fs) or 80, ctag)
+        local last_alpha = nil
+        for _, ch in ipairs(utf8_chars(line.t or "")) do
+            if ch == " " then
+                parts[#parts + 1] = "\\h"
+            else
+                k = k + 1
+                local a, shown = char_fn(k, ch)
+                a = mix_alpha(a, vis)
+                if a ~= last_alpha then
+                    parts[#parts + 1] = string.format("{\\alpha&H%02X&}", a)
+                    last_alpha = a
+                end
+                parts[#parts + 1] = ass_char(shown or ch)
+            end
+        end
+    end
+    return header .. table.concat(parts)
+end
+
+local function count_chars()
+    local n = 0
+    for _, line in ipairs(text_lines()) do
+        for _, ch in ipairs(utf8_chars(line.t or "")) do
+            if ch ~= " " then n = n + 1 end
+        end
+    end
+    return n
+end
+
 function check_file()
     local ok, err = pcall(check_file_impl)
     if not ok then mp.msg.error("VJ Text check_file loi: " .. tostring(err)) end
@@ -482,6 +581,12 @@ function check_file_impl()
             scroll_start_time = mp.get_time()
         end
     end
+
+    -- Lần đọc đầu (vừa bật máy) thì không chạy hiệu ứng VÀO/RA, hiện đúng trạng thái đã lưu.
+    if loaded_once and (json.text_live ~= data.text_live or json.show_mode ~= data.show_mode) then
+        live_change_time = mp.get_time()
+    end
+    loaded_once = true
 
     apply_video_mapping(json, false)
     apply_scale_mode(json.scale_mode, false)
@@ -543,6 +648,23 @@ function draw_marquee_impl()
 
     if _debug_tick % 180 == 1 then
         mp.msg.info(string.format("VJ Text debug: an=%d base_x=%.0f base_y=%.0f pos_mode=%s box=%.0f,%.0f-%.0f,%.0f", an, base_x, base_y, tostring(data.pos_mode), box_x1, box_y1, box_x2, box_y2))
+    end
+
+    local now = mp.get_time()
+    local vis, rise = live_visibility(now)
+    if vis <= 0 then
+        render_standby_footer()
+        return
+    end
+    base_y = base_y + rise
+
+    -- Hiệu ứng nặng (vẽ lại từng chữ / đổi cỡ mỗi khung) chỉ vẽ 30 lần/giây: video ra LED thường
+    -- 25–30 hình/giây nên mắt không thấy khác, Pi đỡ CPU cho phần cắt/co giãn video.
+    -- Cuộn chữ giữ nhịp đầy đủ để chạy mượt.
+    local eff = data.effect
+    if eff == "char_pop" or eff == "zoom" or eff == "bounce" or eff == "shake" then
+        if now - last_heavy_draw < 0.028 then return end  -- timer 16ms -> vẽ cách 1 nhịp ≈ 30/giây
+        last_heavy_draw = now
     end
 
     local ass = assdraw.ass_new()
@@ -607,7 +729,7 @@ function draw_marquee_impl()
         -- Mỗi ký tự là 1 dialogue event ASS riêng (bắt buộc: \pos chỉ có tác dụng nếu
         -- đặt riêng từng event — nhiều \pos trong cùng 1 event sẽ bị libass bỏ qua).
         local t = mp.get_time()
-        local text = data.text_raw or ""
+        local text = display_text():gsub("\n", " ")
         local size = tonumber(data.size) or 80
         local bgr = text_bgr or hex_to_ass_bgr(data.color)
         local style = apply_border_style(string.format("{\\fn%s\\c%s%s\\fs%d%s}", data.font or "Arial Black", bgr, border_tag(data.border, bgr), size, scale_tag()), outline_bgr, text_bgr)
@@ -666,7 +788,7 @@ function draw_marquee_impl()
     elseif data.effect == "typewriter" then
         -- Gõ chữ dần từng ký tự rồi giữ nguyên một lúc, có con trỏ nhấp nháy, sau đó lặp lại.
         local t = mp.get_time()
-        local text = data.text_raw or ""
+        local text = display_text():gsub("\n", " ")
         local chars = utf8_chars(text)
         local total = math.max(1, #chars)
         local reveal_dur = total / (data.speed * 1.8) + 0.15
@@ -706,6 +828,46 @@ function draw_marquee_impl()
         ass:pos(x, base_y)
         ass:append(string.format("{\\an%d%s}", an, scale_tag()) .. inject_fade(apply_border_style(data.ass, outline_bgr, text_bgr)))
 
+    elseif data.effect == "chase" then
+        -- Vệt sáng chạy qua từng chữ, các chữ khác mờ — như đèn chase. Chỉ đổi chuỗi khi vệt
+        -- sáng bước sang chữ kế (vài chục lần/giây tuỳ tốc độ), không vẽ lại mỗi khung.
+        local n = math.max(1, count_chars())
+        local width = math.max(1, math.min(8, tonumber(data.chase_width) or 2))
+        local rate = 2 + data.speed * 1.6            -- chữ/giây
+        local period = n + width + 2
+        local pos = math.floor(now * rate) % period  -- đầu vệt sáng
+        local header = apply_border_style(data.ass:match("^{[^}]-}") or "{}", outline_bgr, text_bgr)
+        local line = build_char_event(header, vis, function(k)
+            if k <= pos and k > pos - width then return 0 end
+            return 0xB0
+        end)
+        if text_bgr then line = line:gsub("\\c" .. hex_to_ass_bgr(data.color), "\\c" .. text_bgr) end
+        ass:pos(base_x, base_y)
+        ass:append(string.format("{\\an%d%s}", an, scale_tag()) .. line)
+
+    elseif data.effect == "decode" then
+        -- Từng chữ quay ký tự ngẫu nhiên rồi khoá đúng chữ, trái sang phải. Chế độ luôn hiện:
+        -- giải mã xong giữ 3 giây rồi lặp. Chế độ bấm VÀO/RA: chỉ giải mã 1 lần lúc bấm VÀO.
+        local n = math.max(1, count_chars())
+        local per = math.max(0.025, 0.12 - data.speed * 0.009)
+        local reveal = n * per + 0.35
+        local phase
+        if data.show_mode == "manual" then
+            phase = now - live_change_time
+        else
+            phase = (now - (last_change_time or 0)) % (reveal + 3.0)
+        end
+        local step = math.floor(now * 15)            -- ký tự ngẫu nhiên đổi 15 lần/giây
+        local header = apply_border_style(data.ass:match("^{[^}]-}") or "{}", outline_bgr, text_bgr)
+        local line = build_char_event(header, vis, function(k, ch)
+            if phase >= 0.35 + k * per then return 0, ch end
+            local r = hash01(step, k)
+            return 0x30, DECODE_POOL[math.floor(r * #DECODE_POOL) + 1]
+        end)
+        if text_bgr then line = line:gsub("\\c" .. hex_to_ass_bgr(data.color), "\\c" .. text_bgr) end
+        ass:pos(base_x, base_y)
+        ass:append(string.format("{\\an%d%s}", an, scale_tag()) .. line)
+
     else -- static
         ass:pos(base_x, base_y)
         ass:append(string.format("{\\an%d%s}", an, scale_tag()) .. inject_fade(apply_border_style(data.ass, outline_bgr, text_bgr)))
@@ -716,7 +878,12 @@ function draw_marquee_impl()
     end
 
     if is_standby_background() then append_standby_footer(ass) end
-    set_osd_ass_if_changed(ass.text)
+    local out_text = ass.text
+    if vis < 1 and data.effect ~= "chase" and data.effect ~= "decode" then
+        local tag = string.format("{\\alpha&H%02X&}", mix_alpha(0, vis))
+        out_text = out_text:gsub("({\\pos%([^)]*%)})", "%1" .. tag)
+    end
+    set_osd_ass_if_changed(out_text)
 end
 
 mp.add_periodic_timer(0.5, check_file)   -- FIX: 0.5s thay vì 1s -> chữ VJ cập nhật nhạy hơn khi vận hành show

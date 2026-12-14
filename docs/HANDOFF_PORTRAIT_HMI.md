@@ -78,6 +78,35 @@ khoảng 1/3 giữa là hình -> LED không full. PIP bị y hệt (khung bị b
 - Thư viện tạo QR thuần Python của Project Nayuki (giấy phép MIT), chép nguyên vào repo để Pi
   không cần cài thêm gói. Cần Python 3.9 trở lên. QR đã quét thử bằng zbarimg ra đúng nội dung.
 
+### Chữ VJ: 5 tính năng mới (src/gui.py + assets/marquee.lua)
+- Python ghép sẵn chữ cuối cùng vào JSON để Lua chỉ việc vẽ: `ass` (hiệu ứng cũ), `display_text`
+  (lượn sóng, gõ chữ), `text_lines` = [{t, fs, c}] (chase, giải mã). Hàm `compose_text_fields(cfg)`.
+- **Chase sáng từng chữ** (`effect: "chase"`, `chase_width` 1–8): vệt sáng chạy qua, chữ còn lại mờ.
+  Gộp luôn kiểu "quét sáng" (vệt rộng).
+- **Giải mã chữ** (`effect: "decode"`): ký tự ngẫu nhiên khoá dần trái sang phải. Luôn hiện thì
+  giải mã xong giữ 3 giây rồi lặp; chế độ bấm tay thì giải mã 1 lần khi bấm VÀO.
+- **Vào – giữ – ra** (`show_mode: always|manual`, `text_live: in|out`): HMI bấm VÀO (hiện dần +
+  trồi lên 0,6 s) / RA (mờ 0,4 s). Lúc đứng yên không vẽ lại.
+- **Tiêu đề + tên + dòng phụ** (`layout: title_name`, `title_text`, `sub_text`, `title_size_pct`,
+  `title_color`). Mỗi dòng ghi rõ màu `\c`; chế độ cầu vồng tự đổi màu chung sang màu cầu vồng.
+- **Danh sách tên** (`list_enabled`, `text_list` tối đa 60 dòng, `list_index`): HMI bấm TIẾP / LÙI.
+  Web lưu giữ nguyên `list_index`, `text_live` (chỉ HMI đổi), tự kẹp index khi danh sách ngắn lại.
+- Hiệu ứng nặng (lượn sóng, zoom, nảy, rung) vẽ tối đa ~30 lần/giây thay vì ~60 để nhẹ Pi 4.
+- Đã kiểm bằng mpv: chữ tĩnh chỉ vẽ 1 lần; chase ~7 lần/giây; giải mã chỉ vẽ lại lúc đang giải mã.
+
+### Giao diện màn cảm ứng v2.2 (HMI)
+- Màn chính: danh sách bài bên trái có nút ▲▼ cuộn trang; bên phải 6 ô chức năng 2 dòng
+  (MÀN LED, CỠ HÌNH, CHỮ VJ, LẶP, USB, ĐIỆN THOẠI = QR trang web) với vạch màu trạng thái.
+- Mọi màn phụ dùng chung thanh tiêu đề (`_header`), bảng màu `HMI_*` và cửa sổ `_popup`.
+- Nút CHỮ VJ mở bảng chữ: bật/tắt, cách hiện, VÀO / RA to, TIẾP / LÙI danh sách, ◀ hiệu ứng ▶.
+- `activebackground` = màu nút: trên màn cảm ứng con trỏ nằm lại chỗ vừa chạm nên không dùng màu hover.
+
+### Trang web làm lại
+- 4 tab: Chữ VJ, Màn LED, Hệ thống, File USB. Mỗi phần là 1 thẻ đánh số; phần ít dùng
+  (vị trí, vùng chữ, tải phông, reset) thu gọn, bấm tiêu đề để mở.
+- Thanh Lưu cố định ở đáy. Màu viết thẳng (không dùng biến CSS) để chạy cả trình duyệt cũ.
+- Giữ nguyên mọi id, tên field POST và JS cũ (`saveData`, `switchTab`, quản lý file).
+
 ## 3. Cách kiểm tra trên Pi + LED
 
 1. `git fetch && git checkout fix/portrait-led-full`, khởi động lại service
@@ -95,6 +124,9 @@ khoảng 1/3 giữa là hình -> LED không full. PIP bị y hệt (khung bị b
    trang chỉnh. Thử thêm khi đang cắm dây mạng.
 9. Cài đặt > Tắt máy / Khởi động lại: bấm HUỶ không có gì xảy ra; bấm nút đỏ/vàng mới chạy.
 10. Python trên Pi phải 3.9 trở lên (`python3 --version`) vì qrcodegen.py.
+11. Chữ VJ mới: thử chase, giải mã, bố cục tiêu đề + tên, danh sách tên TIẾP / LÙI trên HMI,
+    chế độ bấm VÀO / RA. Bấm FPS/CPU khi chạy chase trên video 1080p.
+12. Web trên điện thoại: mở từng thẻ thu gọn, Lưu, xem HMI và LED đổi theo trong ~2 giây.
 
 ## 4. Chưa xác minh
 
