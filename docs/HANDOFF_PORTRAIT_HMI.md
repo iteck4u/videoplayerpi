@@ -59,7 +59,24 @@ khoảng 1/3 giữa là hình -> LED không full. PIP bị y hệt (khung bị b
 - Bấm − / + liên tục chỉ ghi file 1 lần sau khi ngừng bấm nửa giây.
 - Nút trên HMI tự cập nhật khi đổi cấu hình từ web (khoảng 2 giây).
 - PAUSE đồng bộ theo trạng thái thật của mpv.
-- Cài đặt: Reboot/Shutdown hỏi xác nhận trước (trước đây chạm là tắt luôn).
+- Cài đặt: Khởi động lại / Tắt máy hỏi xác nhận bằng hộp thoại nút to (trước đây chạm là tắt luôn).
+- Bật Wi-Fi dự phòng xong tự bung màn QR: (1) QR vào Wi-Fi, (2) QR mở trang chỉnh
+  http://<IP card Wi-Fi>:8080. Lấy IP của chính card Wi-Fi, không lấy IP cổng dây.
+- Nút "QR trang chỉnh" trong Cài đặt: QR mở trang web khi máy đang có mạng; chưa có mạng thì
+  hiện nút bật Wi-Fi dự phòng ngay tại đó.
+- Lỗi bật Wi-Fi hiện bằng hộp thoại to thay cho messagebox nhỏ.
+- Bảng MÀN có nút "CHỮ VJ: TỰ BÙ THEO TỈ LỆ LED / CHỈNH TAY" (field `text_auto_fit`).
+
+### Chữ VJ tự bù theo tỉ lệ LED (assets/marquee.lua + web tab Chữ VJ)
+- Ở chế độ "Theo tỉ lệ màn LED", processor co khung 1920×1080 về màn thật nên chữ bị bóp ngang.
+  Bật `text_auto_fit` (mặc định bật) thì chữ tự giãn ngang 1920/(1080 × R/C): 2:3 → 267%,
+  3:2,5 → 148%. "Tỉ lệ Ngang/Dọc" của chữ vẫn nhân thêm để tinh chỉnh.
+- Tắt thì chỉnh tay như cũ. Chế độ Tràn viền / PIP không bị ảnh hưởng.
+- Đã kiểm bằng mpv: hệ số ra đúng 267% / 148% / 100% (tắt) / 100% (chế độ khác).
+
+### src/qrcodegen.py (mới)
+- Thư viện tạo QR thuần Python của Project Nayuki (giấy phép MIT), chép nguyên vào repo để Pi
+  không cần cài thêm gói. Cần Python 3.9 trở lên. QR đã quét thử bằng zbarimg ra đúng nội dung.
 
 ## 3. Cách kiểm tra trên Pi + LED
 
@@ -72,8 +89,12 @@ khoảng 1/3 giữa là hình -> LED không full. PIP bị y hệt (khung bị b
 5. Bấm FPS/CPU trong Cài đặt khi đang phát chế độ tỉ lệ LED với video 1080p: bộ lọc chạy bằng
    CPU nên cần xem có tụt khung không.
 6. Xem `mpv_debug.log`: dòng `Mapping: da ap dung ... vf=...` và không có `ap dung filter that bai`.
-7. Chữ VJ ở chế độ tỉ lệ LED: processor co ngang khung 1920 về màn thật nên chữ bị hẹp lại;
-   tạm bù bằng "Tỉ lệ ngang" của chữ trên web (vd 2:3 cần khoảng 267%).
+7. Chữ VJ ở chế độ tỉ lệ LED: bật chữ, nhìn trên LED thật chữ phải đúng dáng (không bị hẹp).
+   Tắt "tự bù" trên HMI thì chữ phải hẹp lại như cũ.
+8. Cài đặt > Bật Wi-Fi dự phòng + QR: quét QR 1 bằng điện thoại vào Wi-Fi, quét QR 2 mở được
+   trang chỉnh. Thử thêm khi đang cắm dây mạng.
+9. Cài đặt > Tắt máy / Khởi động lại: bấm HUỶ không có gì xảy ra; bấm nút đỏ/vàng mới chạy.
+10. Python trên Pi phải 3.9 trở lên (`python3 --version`) vì qrcodegen.py.
 
 ## 4. Chưa xác minh
 

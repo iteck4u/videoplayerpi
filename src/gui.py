@@ -3,6 +3,7 @@ from tkinter import messagebox
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from usb_scan import find_usb_path, get_media_files_from_folder, IMAGE_EXTENSIONS, VIDEO_EXTENSIONS, CATEGORIES
 from mpv_backend import MPVBackend
+from qrcodegen import QrCode  # thư viện QR thuần Python (Project Nayuki, MIT), không cần cài thêm
 from config import BASE_DIR, LOG_FILE, JSON_FILE, MPV_SOCKET  # 1 nguồn duy nhất, dùng chung với marquee.lua
 
 APP_VERSION = "2.0"
@@ -164,6 +165,20 @@ def get_local_ip():
             continue
     return "N/A"
 
+def get_wifi_ap_ip():
+    """IP của chính card Wi-Fi đang phát (thường 10.42.0.1). Không dùng get_local_ip() cho QR
+    Wi-Fi: nếu máy đang cắm cả dây mạng, get_local_ip() trả IP cổng dây, điện thoại đang ở
+    Wi-Fi dự phòng sẽ không mở được trang chỉnh."""
+    try:
+        r = subprocess.run(["nmcli", "-g", "IP4.ADDRESS", "device", "show", find_wifi_interface()],
+                           capture_output=True, text=True, timeout=2)
+        addr = r.stdout.strip().split("\n")[0].split("/")[0].strip()
+        if addr:
+            return addr
+    except Exception:
+        pass
+    return None
+
 def send_mpv_cmd(cmd_list, timeout=1.0):
     """Gửi 1 lệnh trực tiếp tới socket IPC của mpv, độc lập với luồng touchscreen
     (MPVBackend) — socket IPC của mpv hỗ trợ nhiều client kết nối đồng thời, nên trang
@@ -248,6 +263,7 @@ DEFAULT_TEXT_FIELDS = {
     "fade": "on", "fade_duration": 0.3,
     "text_x1": 0, "text_y1": 0, "text_x2": 1920, "text_y2": 1080,
     "text_scale_x": 100, "text_scale_y": 100,
+    "text_auto_fit": "on",
 }
 
 def get_network_info():
@@ -861,6 +877,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         document.getElementById('post_text_x2').value = document.getElementById('text_x2').value;
         document.getElementById('post_text_y2').value = document.getElementById('text_y2').value;
         document.getElementById('post_text_scale_x').value = document.getElementById('text_scale_x').value;
+        document.getElementById('post_text_auto_fit').value = document.getElementById('text_auto_fit').value;
         document.getElementById('post_text_scale_y').value = document.getElementById('text_scale_y').value;
         document.getElementById('post_pos_mode').value = document.getElementById('pos_mode').value;
         document.getElementById('post_text_pos_x').value = document.getElementById('text_pos_x').value;
@@ -1233,6 +1250,12 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 </div>
                 <button type="button" onclick="setTextRegionFull()" style="width:100%; padding:10px; margin-bottom:15px; border:none; border-radius:6px; background:#475569; color:white; font-weight:bold; cursor:pointer;">↺ Đặt lại Toàn Màn Hình (0,0 → 1920,1080)</button>
 
+                <label>🔁 Tự bù độ rộng chữ theo tỉ lệ màn LED (chế độ "Theo tỉ lệ màn LED"):</label>
+                <select id="text_auto_fit">
+                    <option value="on" ___TEXT_AUTO_FIT_ON___>✅ Tự bù — chữ trên LED giữ đúng dáng, không bị hẹp ngang</option>
+                    <option value="off" ___TEXT_AUTO_FIT_OFF___>⭕ Tắt — tự chỉnh tay bằng Tỉ lệ Ngang/Dọc bên dưới</option>
+                </select>
+                <p style="margin:-8px 0 12px;color:#94a3b8;font-size:12px;">Khi bật, Tỉ lệ Ngang/Dọc bên dưới vẫn dùng để tinh chỉnh thêm (100% = đúng dáng).</p>
                 <label>📏 Tỉ lệ chữ riêng Ngang/Dọc — bù méo hình khi vùng Mapping PIP không đúng 16:9:</label>
                 <div class="row">
                     <div>
@@ -1429,6 +1452,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <input type="hidden" name="text_x2" id="post_text_x2">
         <input type="hidden" name="text_y2" id="post_text_y2">
         <input type="hidden" name="text_scale_x" id="post_text_scale_x">
+        <input type="hidden" name="text_auto_fit" id="post_text_auto_fit">
         <input type="hidden" name="text_scale_y" id="post_text_scale_y">
         <input type="hidden" name="pos_mode" id="post_pos_mode">
         <input type="hidden" name="text_pos_x" id="post_text_pos_x">
@@ -1473,7 +1497,7 @@ class WebHandler(BaseHTTPRequestHandler):
             "font": "Arial Black", "color": "#00ffff", "size": 80, "border": "thick_black",
             "pos_v": "bottom", "pos_h": "center", "pos_margin": 80, "fade": "on", "fade_duration": 0.3,
             "text_x1": 0, "text_y1": 0, "text_x2": 1920, "text_y2": 1080,
-            "text_scale_x": 100, "text_scale_y": 100,
+            "text_scale_x": 100, "text_scale_y": 100, "text_auto_fit": "on",
             "pos_mode": "anchor", "text_pos_x": 960, "text_pos_y": 1000,
             "text_enabled": "off"
         }
@@ -1551,6 +1575,9 @@ class WebHandler(BaseHTTPRequestHandler):
         html = html.replace("___VAL_TEXT_X2___", str(config.get('text_x2', 1920)))
         html = html.replace("___VAL_TEXT_Y2___", str(config.get('text_y2', 1080)))
         html = html.replace("___VAL_SCALE_X___", str(config.get('text_scale_x', 100)))
+        auto_fit = config.get('text_auto_fit', 'on') != 'off'
+        html = html.replace("___TEXT_AUTO_FIT_ON___", "selected" if auto_fit else "")
+        html = html.replace("___TEXT_AUTO_FIT_OFF___", "" if auto_fit else "selected")
         html = html.replace("___VAL_SCALE_Y___", str(config.get('text_scale_y', 100)))
         pos_mode_val = config.get('pos_mode', 'anchor')
         html = html.replace("___POSMODE_ANCHOR___", "selected" if pos_mode_val == 'anchor' else "")
@@ -1785,6 +1812,7 @@ class WebHandler(BaseHTTPRequestHandler):
             "pos_mode": pos_mode, "text_pos_x": text_pos_x, "text_pos_y": text_pos_y,
             "text_enabled": text_enabled,
             "text_scale_x": text_scale_x, "text_scale_y": text_scale_y,
+            "text_auto_fit": "off" if parsed.get('text_auto_fit', ['on'])[0] == "off" else "on",
             "ass": ass_str
         }
 
@@ -2167,6 +2195,38 @@ HMI_VIDEO_MODES = [
 ]
 PORTRAIT_PRESETS = [(2, 3), (3, 4), (9, 16), (1, 2)]
 
+WEB_PORT = 8080
+AP_FALLBACK_IP = "10.42.0.1"  # IP mặc định của NetworkManager ở chế độ trạm phát (shared)
+
+def wifi_qr_payload(ssid, password):
+    """Chuỗi QR chuẩn để điện thoại (camera iPhone/Android) quét là vào Wi-Fi luôn."""
+    esc = lambda t: re.sub(r'([\\;,:"])', r'\\\1', t)
+    return f"WIFI:T:WPA;S:{esc(ssid)};P:{esc(password)};;"
+
+def web_url_for_ip(ip):
+    return f"http://{ip}:{WEB_PORT}"
+
+def draw_qr(canvas, text, size):
+    """Vẽ mã QR lên Canvas (nền trắng, viền trắng 2 ô để camera dễ bắt)."""
+    qr = QrCode.encode_text(text, QrCode.Ecc.MEDIUM)
+    n = qr.get_size()
+    border = 2
+    cell = max(1, size // (n + 2 * border))
+    total = cell * (n + 2 * border)
+    canvas.config(width=total, height=total, bg="white", highlightthickness=0)
+    for y in range(n):
+        x = 0
+        while x < n:
+            if qr.get_module(x, y):
+                x0 = x
+                while x < n and qr.get_module(x, y):
+                    x += 1  # gộp các ô đen liền nhau thành 1 hình chữ nhật -> vẽ nhanh trên Pi
+                canvas.create_rectangle((x0 + border) * cell, (y + border) * cell,
+                                        (x + border) * cell, (y + border + 1) * cell,
+                                        fill="black", outline="")
+            else:
+                x += 1
+
 def fmt_ratio_part(v):
     v = round(float(v), 1)
     return str(int(v)) if v == int(v) else str(v).replace(".", ",")  # 2,5 kiểu Việt
@@ -2199,6 +2259,7 @@ class HMIApp:
         self.portrait_rw = safe_ratio_part(cfg.get('portrait_rw', 9), 9)
         self.portrait_rh = safe_ratio_part(cfg.get('portrait_rh', 16), 16)
         self.text_enabled = cfg.get('text_enabled', 'off') == 'on'
+        self.text_auto_fit = cfg.get('text_auto_fit', 'on') != 'off'
 
         threading.Thread(target=start_web_server, daemon=True).start()
         self.setup_ui()
@@ -2324,6 +2385,7 @@ class HMIApp:
         self.portrait_rw = safe_ratio_part(cfg.get('portrait_rw', self.portrait_rw), self.portrait_rw)
         self.portrait_rh = safe_ratio_part(cfg.get('portrait_rh', self.portrait_rh), self.portrait_rh)
         self.text_enabled = cfg.get('text_enabled', 'off') == 'on'
+        self.text_auto_fit = cfg.get('text_auto_fit', 'on') != 'off'
         self.scale_mode = clamp(safe_int(cfg.get('scale_mode', self.scale_mode), self.scale_mode), 0, 2)
         self.refresh_toggle_buttons()
 
@@ -2445,6 +2507,24 @@ class HMIApp:
         for rw, rh in PORTRAIT_PRESETS:
             b = self._btn(presets, f"{rw}:{rh}" if (rw, rh) == (9, 16) else f"{rw}×{rh}", "#334155", lambda a=rw, c=rh: step(rw=a, rh=c), size=11)
             b.pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2, ipady=4); ratio_widgets.append(b)
+
+        # Tự bù độ rộng chữ VJ theo tỉ lệ LED (tắt thì chỉnh tay trên web)
+        btn_fit = self._btn(pop, "", "#334155", lambda: toggle_fit(), size=10)
+        btn_fit.pack(fill=tk.X, padx=8, pady=(2, 4), ipady=3)
+        ratio_widgets.append(btn_fit)
+
+        def toggle_fit():
+            self.text_auto_fit = not self.text_auto_fit
+            self.save_field_later("text_auto_fit", "on" if self.text_auto_fit else "off", delay_ms=0)
+            paint()
+
+        _paint_modes = paint
+
+        def paint():
+            _paint_modes()
+            fit_bg = "#16a34a" if self.text_auto_fit else "#475569"
+            btn_fit.config(text="CHỮ VJ: TỰ BÙ THEO TỈ LỆ LED" if self.text_auto_fit else "CHỮ VJ: CHỈNH TAY (tự bù đang tắt)",
+                           bg=fit_bg, activebackground=fit_bg)
         paint()
 
     # ------------------------------------------------------------------ phát / USB
@@ -2551,21 +2631,19 @@ class HMIApp:
 
     # ------------------------------------------------------------------ cài đặt
     def enable_wifi_hotspot(self):
+        self.set_status("ĐANG BẬT WI-FI DỰ PHÒNG...", "busy")
+        self.root.update()
         ok, msg = activate_wifi_ap()
         if ok:
-            messagebox.showinfo(
-                "Wi-Fi",
-                f"Đã bật trạm phát Wi-Fi '{WIFI_AP_SSID}'.\n"
-                f"Mật khẩu: {WIFI_AP_PASSWORD}\n"
-                "Sau khi kết nối, truy cập địa chỉ IP hiển thị trong mục Hệ thống."
-            )
+            self.set_status(f"ĐÃ BẬT WI-FI: {WIFI_AP_SSID}", "ok")
+            # Bung luôn 2 mã QR: vào Wi-Fi + mở trang chỉnh, khỏi phải gõ mật khẩu / IP.
+            self.show_qr_panel(with_wifi=True)
         else:
-            messagebox.showerror(
-                "Wi-Fi",
-                f"Không bật được trạm phát Wi-Fi.\n"
-                "Kiểm tra NetworkManager, card Wi-Fi và quyền chạy nmcli.\n\n"
-                f"Chi tiết: {msg}"
-            )
+            self.set_status("LỖI BẬT WI-FI DỰ PHÒNG", "error")
+            self.big_dialog(self.root, "KHÔNG BẬT ĐƯỢC WI-FI",
+                            "Kiểm tra NetworkManager, card Wi-Fi và quyền chạy nmcli.\n\n"
+                            f"Chi tiết: {msg[:160]}", "#f87171",
+                            [("ĐÓNG", "#475569", None)])
 
     def adjust_volume(self, delta, label=None):
         current = self.player.send_cmd(["get_property", "volume"])
@@ -2601,11 +2679,103 @@ class HMIApp:
 
         threading.Thread(target=measure, daemon=True).start()
 
+    def show_qr_panel(self, with_wifi=False):
+        """Màn QR 480x320: (trái) quét vào Wi-Fi dự phòng, (phải) quét mở trang chỉnh trên web.
+        Khi máy đang ở mạng thường (with_wifi=False) chỉ hiện QR trang chỉnh, to hơn."""
+        if with_wifi:
+            # AP vừa bật, nmcli có thể chưa kịp báo IP -> dùng IP mặc định của NetworkManager
+            ip = get_wifi_ap_ip() or AP_FALLBACK_IP
+        else:
+            ip = get_local_ip()
+        url = web_url_for_ip(ip) if ip and ip != "N/A" else None
+
+        pop = tk.Toplevel(self.root)
+        pop.geometry("480x320+0+0")
+        pop.configure(bg=HMI_BG)
+        pop.config(cursor="none")
+        pop.transient(self.root)
+        try: pop.grab_set()
+        except tk.TclError: pass  # có thể đang có cửa sổ khác giữ grab (vd Cài đặt)
+
+        head = tk.Frame(pop, bg=HMI_PANEL, height=36)
+        head.pack(fill=tk.X)
+        head.pack_propagate(False)
+        title = "QUÉT ĐỂ KẾT NỐI & CHỈNH" if with_wifi else "QUÉT ĐỂ MỞ TRANG CHỈNH"
+        tk.Label(head, text=title, font=(HMI_FONT, 12, "bold"), bg=HMI_PANEL, fg="#38bdf8").pack(side=tk.LEFT, padx=8)
+        self._btn(head, "ĐÓNG ✕", "#ef4444", pop.destroy, size=11, padx=14).pack(side=tk.RIGHT, fill=tk.Y)
+
+        body = tk.Frame(pop, bg=HMI_BG)
+        body.pack(expand=True, fill=tk.BOTH, pady=4)
+
+        def column(parent, step_text, payload, lines, qr_size):
+            col = tk.Frame(parent, bg=HMI_BG)
+            col.pack(side=tk.LEFT, expand=True, fill=tk.BOTH)
+            tk.Label(col, text=step_text, font=(HMI_FONT, 10, "bold"), bg=HMI_BG, fg="#fbbf24").pack()
+            c = tk.Canvas(col)
+            draw_qr(c, payload, qr_size)
+            c.pack(pady=2)
+            for txt, color in lines:
+                tk.Label(col, text=txt, font=(HMI_FONT, 9, "bold"), bg=HMI_BG, fg=color).pack()
+
+        if with_wifi:
+            column(body, "① Quét vào Wi-Fi", wifi_qr_payload(WIFI_AP_SSID, WIFI_AP_PASSWORD),
+                   [(f"Wi-Fi: {WIFI_AP_SSID}", "white"), (f"Mật khẩu: {WIFI_AP_PASSWORD}", "#cbd5e1")], 170)
+            if url:
+                column(body, "② Quét mở trang chỉnh", url, [(url, "white"), ("(sau khi đã vào Wi-Fi)", "#94a3b8")], 170)
+        elif url:
+            column(body, "Điện thoại cùng mạng với máy phát", url, [(url, "white")], 200)
+        else:
+            tk.Label(body, text="Chưa có mạng.\nBật Wi-Fi dự phòng để điện thoại kết nối.", font=(HMI_FONT, 13, "bold"),
+                     bg=HMI_BG, fg="#f87171", justify=tk.CENTER).pack(expand=True)
+
+            def turn_on_ap():
+                try: pop.grab_release()
+                except tk.TclError: pass
+                pop.destroy()
+                self.enable_wifi_hotspot()
+
+            self._btn(body, "📡 BẬT WI-FI DỰ PHÒNG", "#0d9488", turn_on_ap, size=14).pack(
+                fill=tk.X, padx=40, pady=(0, 18), ipady=12)
+
+    def big_dialog(self, parent, title, text, color, buttons):
+        """Hộp thoại phủ kín 480x320, nút to dễ chạm (messagebox mặc định nút bé tí trên LCD 3.5").
+        buttons: [(nhãn, màu, hàm hoặc None)] — bấm nút nào cũng đóng hộp thoại trước."""
+        dlg = tk.Toplevel(parent)
+        dlg.geometry("480x320+0+0")
+        dlg.configure(bg=HMI_BG)
+        dlg.config(cursor="none")
+        dlg.transient(parent)
+        try: dlg.grab_set()
+        except tk.TclError: pass
+        tk.Label(dlg, text=title, font=(HMI_FONT, 16, "bold"), bg=HMI_BG, fg=color).pack(pady=(26, 8))
+        tk.Label(dlg, text=text, font=(HMI_FONT, 11, "bold"), bg=HMI_BG, fg="#cbd5e1",
+                 justify=tk.CENTER, wraplength=440).pack(expand=True, fill=tk.BOTH, padx=12)
+        row = tk.Frame(dlg, bg=HMI_BG, height=78)
+        row.pack(fill=tk.X, padx=8, pady=8)
+        row.pack_propagate(False)
+
+        def run(fn):
+            def go():
+                try: dlg.grab_release()
+                except tk.TclError: pass
+                dlg.destroy()
+                if parent is not self.root:
+                    try: parent.grab_set()  # trả lại quyền chạm cho cửa sổ Cài đặt
+                    except tk.TclError: pass
+                if fn: fn()
+            return go
+
+        for label, bg, fn in buttons:
+            self._btn(row, label, bg, run(fn), size=14).pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=4)
+        return dlg
+
     def confirm_power(self, parent, action):
         # FIX: trước đây Reboot/Shutdown chạy ngay khi chạm — lỡ tay giữa show là tắt luôn màn LED.
         label = "KHỞI ĐỘNG LẠI" if action == "reboot" else "TẮT MÁY"
-        if messagebox.askyesno("Xác nhận", f"{label} máy phát?\nMàn LED sẽ mất hình.", parent=parent):
-            os.system(action)
+        title = "KHỞI ĐỘNG LẠI MÁY PHÁT?" if action == "reboot" else "TẮT MÁY PHÁT?"
+        self.big_dialog(parent, title, "Màn LED sẽ mất hình cho tới khi máy chạy lại.", "#fbbf24",
+                        [("HUỶ", "#475569", None),
+                         (label, "#ca8a04" if action == "reboot" else "#b91c1c", lambda: os.system(action))])
 
     def open_settings(self):
         pop = tk.Toplevel(self.root)
@@ -2651,12 +2821,20 @@ class HMIApp:
         for delta, label in [(-10, "−10"), (-5, "−5"), (5, "+5"), (10, "+10")]:
             self._btn(vol_btn_row, label, "#475569", lambda d=delta: self.adjust_volume(d, vol_label), size=12).pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
 
-        frame_sys = tk.Frame(pop, bg=HMI_PANEL, height=44)
-        frame_sys.pack(fill=tk.X, padx=8, pady=3)
+        def open_after_close(fn):
+            pop.destroy()  # đóng Cài đặt trước để màn QR nhận chạm (tránh 2 cửa sổ cùng giữ grab)
+            self.root.after(50, fn)
+
+        frame_sys = tk.Frame(pop, bg=HMI_PANEL, height=40)
+        frame_sys.pack(fill=tk.X, padx=8, pady=(3, 2))
         frame_sys.pack_propagate(False)
-        self._btn(frame_sys, "📡 Wi-Fi dự phòng", "#10b981", self.enable_wifi_hotspot, size=10).pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
-        self._btn(frame_sys, "Reboot", "#ca8a04", lambda: self.confirm_power(pop, "reboot"), size=10).pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
-        self._btn(frame_sys, "Shutdown", "#b91c1c", lambda: self.confirm_power(pop, "poweroff"), size=10).pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
+        self._btn(frame_sys, "📡 Bật Wi-Fi dự phòng + QR", "#10b981", lambda: open_after_close(self.enable_wifi_hotspot), size=10).pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
+        self._btn(frame_sys, "▦ QR trang chỉnh", "#2563eb", lambda: open_after_close(self.show_qr_panel), size=10).pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
+        frame_pwr = tk.Frame(pop, bg=HMI_PANEL, height=38)
+        frame_pwr.pack(fill=tk.X, padx=8, pady=(2, 2))
+        frame_pwr.pack_propagate(False)
+        self._btn(frame_pwr, "Khởi động lại", "#ca8a04", lambda: self.confirm_power(pop, "reboot"), size=10).pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
+        self._btn(frame_pwr, "Tắt máy", "#b91c1c", lambda: self.confirm_power(pop, "poweroff"), size=10).pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
         tk.Label(pop, text=f"HaiTuEvent.com  •  v{APP_VERSION}", font=(HMI_FONT, 8), bg=HMI_PANEL, fg="#64748b").pack(side=tk.BOTTOM, pady=3)
 
     # ------------------------------------------------------------------ cập nhật định kỳ

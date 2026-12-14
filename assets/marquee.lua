@@ -51,7 +51,7 @@ local data = {
     pos_v = "bottom", pos_h = "center", pos_margin = 80, fade = "on",
     pos_mode = "anchor", text_pos_x = 960, text_pos_y = 1000,
     text_x1 = 0, text_y1 = 0, text_x2 = 1920, text_y2 = 1080,
-    text_scale_x = 100, text_scale_y = 100
+    text_scale_x = 100, text_scale_y = 100, text_auto_fit = "on"
 }
 local current_raw = ""
 local applied_mapping_key = nil
@@ -292,10 +292,24 @@ end
 -- Trả về thẻ \fscx\fscy kết hợp giữa tỉ lệ chữ người dùng đặt (data.text_scale_x/y, bù méo
 -- hình khi mapping PIP) VÀ tỉ lệ riêng của từng hiệu ứng (extra_x/extra_y, ví dụ hiệu ứng
 -- Zoom/Bounce tự phóng to thu nhỏ theo nhịp) — 2 tỉ lệ này nhân với nhau (base 100%).
+-- Hệ số tự bù độ rộng chữ ở chế độ "Theo tỉ lệ màn LED": vùng cắt cw×1080 bị kéo ra 1920
+-- rồi processor co lại đúng màn thật, nên chữ vẽ trên khung 1920 sẽ bị HẸP NGANG đi cw/1920
+-- trên LED. Kéo giãn chữ trước theo 1920/cw để trên LED chữ giữ đúng dáng.
+-- Tắt bằng text_auto_fit = "off" (khi đó chỉnh tay bằng text_scale_x như cũ).
+local function text_fit_factor_x()
+    if data.mode ~= "portrait_crop" or data.text_auto_fit == "off" then return 1 end
+    local r = portrait_ratio(data)
+    local cw, ch = even(OUT_H * r), OUT_H
+    if cw > OUT_W then cw, ch = OUT_W, even(OUT_W / r) end
+    -- Vùng cắt rộng hơn 16:9 (bị kẹp) thì processor giãn dọc thay vì bóp ngang: bù chiều ngược lại
+    -- bằng cách giãn ngang tương đương (giữ tỉ lệ rộng/cao của chữ trên LED).
+    return (OUT_W / cw) * (ch / OUT_H)
+end
+
 local function scale_tag(extra_x, extra_y)
     extra_x = extra_x or 100
     extra_y = extra_y or 100
-    local sx = (tonumber(data.text_scale_x) or 100) * extra_x / 100
+    local sx = (tonumber(data.text_scale_x) or 100) * extra_x / 100 * text_fit_factor_x()
     local sy = (tonumber(data.text_scale_y) or 100) * extra_y / 100
     return string.format("\\fscx%.0f\\fscy%.0f", sx, sy)
 end
