@@ -311,12 +311,24 @@ local function text_fit_factor_x()
     return (OUT_W / cw) * (ch / OUT_H)
 end
 
-local function scale_tag(extra_x, extra_y)
+local function scale_values(extra_x, extra_y)
     extra_x = extra_x or 100
     extra_y = extra_y or 100
     local sx = (tonumber(data.text_scale_x) or 100) * extra_x / 100 * text_fit_factor_x()
     local sy = (tonumber(data.text_scale_y) or 100) * extra_y / 100
+    return sx, sy
+end
+
+local function scale_tag(extra_x, extra_y)
+    local sx, sy = scale_values(extra_x, extra_y)
     return string.format("\\fscx%.0f\\fscy%.0f", sx, sy)
+end
+
+-- Khoảng cách chữ thêm (px, \fsp) người dùng chỉnh trên web/màn cảm ứng; 0 = mặc định của font.
+local function letter_spacing()
+    local v = tonumber(data.letter_spacing) or 0
+    if v < -10 then v = -10 elseif v > 60 then v = 60 end
+    return v
 end
 
 -- Chuẩn hoá vùng hiển thị chữ hiện tại từ data, kẹp về vùng hợp lệ (đề phòng dữ liệu cũ/thiếu
@@ -537,23 +549,30 @@ local function mix_alpha(a, vis)
 end
 
 -- Dựng 1 event nhiều dòng, mỗi ký tự có thể có alpha / ký tự thay riêng.
--- char_fn(k, ch) -> (alpha 0..255, ký tự hiển thị); k đếm ký tự không phải khoảng trắng.
+-- char_fn(k, ch, w) -> (alpha 0..255, ký tự hiển thị, thẻ thêm hoặc nil); k đếm ký tự không phải
+-- khoảng trắng, w đếm từ (1, 2, ...). Thẻ thêm (vd \\fscx\\fscy) ghi riêng cho từng ký tự.
 local function build_char_event(header, vis, char_fn)
     local parts = {}
-    local k = 0
+    local k, w, in_word = 0, 0, false
     for li, line in ipairs(text_lines()) do
         if li > 1 then parts[#parts + 1] = "\\N" end
+        in_word = false
         local ctag = "\\c" .. ((line.c and line.c ~= "") and line.c or hex_to_ass_bgr(data.color))
         parts[#parts + 1] = string.format("{\\fs%d%s}", tonumber(line.fs) or 80, ctag)
         local last_alpha = nil
         for _, ch in ipairs(utf8_chars(line.t or "")) do
             if ch == " " then
                 parts[#parts + 1] = "\\h"
+                in_word = false
             else
                 k = k + 1
-                local a, shown = char_fn(k, ch)
+                if not in_word then w = w + 1; in_word = true end
+                local a, shown, extra = char_fn(k, ch, w)
                 a = mix_alpha(a, vis)
-                if a ~= last_alpha then
+                if extra then
+                    parts[#parts + 1] = string.format("{\\alpha&H%02X&%s}", a, extra)
+                    last_alpha = a
+                elseif a ~= last_alpha then
                     parts[#parts + 1] = string.format("{\\alpha&H%02X&}", a)
                     last_alpha = a
                 end
@@ -564,13 +583,36 @@ local function build_char_event(header, vis, char_fn)
     return header .. table.concat(parts)
 end
 
+-- Chèn thẻ ngay sau khối thẻ đầu của dòng chữ (để ghi đè \\fsp/\\alpha có sẵn trong khối đầu).
+local function inject_after_header(line, tags)
+    local head, rest = line:match("^({[^}]-})(.*)$")
+    if not head then return "{" .. tags .. "}" .. line end
+    return head .. "{" .. tags .. "}" .. rest
+end
+
+-- Đếm số từ của toàn bộ chữ (cho hiệu ứng từng từ bật).
+local function count_words()
+    local n = 0
+    for _, line in ipairs(text_lines()) do
+        for _ in (line.t or ""):gmatch("%S+") do n = n + 1 end
+    end
+    return n
+end
+
+-- Pha hoạt cảnh 1 lần rồi giữ: luôn hiện thì lặp (chạy dur rồi nghỉ hold), bấm VÀO/RA thì chạy
+-- 1 lần đúng lúc bấm VÀO.
+local function anim_phase(now, dur, hold)
+    if data.show_mode == "manual" then return now - live_change_time end
+    return (now - last_change_time) % (dur + hold)
+end
+
 -- Ước lượng bề ngang chữ (px trên khung 1920) để hiệu ứng quét/mở chạy khớp chữ thật, không
 -- phải quét cả màn hình. Không đo font thật (tốn CPU) — chữ hoa đậm rộng khoảng 0,62 cỡ chữ.
 local function text_span(base_x)
     local w = 0
     for _, line in ipairs(text_lines()) do
         local n = #utf8_chars(line.t or "")
-        w = math.max(w, n * (tonumber(line.fs) or 80) * 0.62)
+        w = math.max(w, n * ((tonumber(line.fs) or 80) * 0.62 + letter_spacing()))
     end
     w = w * (tonumber(data.text_scale_x) or 100) / 100 * text_fit_factor_x()
     if data.pos_h == "left" then return base_x, base_x + w end
@@ -700,7 +742,8 @@ function draw_marquee_impl()
     -- Cuộn chữ giữ nhịp đầy đủ để chạy mượt.
     local eff = data.effect
     if eff == "char_pop" or eff == "zoom" or eff == "bounce" or eff == "shake" or eff == "breathe"
-            or eff == "sweep" or eff == "split_reveal" or eff == "flip" or eff == "glitch" then
+            or eff == "sweep" or eff == "split_reveal" or eff == "flip" or eff == "glitch"
+            or eff == "tracking_in" or eff == "stamp" or eff == "word_pop" or eff == "grow_up" then
         if now - last_heavy_draw < 0.028 then return end  -- timer 16ms -> vẽ cách 1 nhịp ≈ 30/giây
         last_heavy_draw = now
     end
@@ -772,14 +815,15 @@ function draw_marquee_impl()
         local bgr = text_bgr or hex_to_ass_bgr(data.color)
         local style = apply_border_style(string.format("{\\fn%s\\c%s%s\\fs%d%s}", data.font or "Arial Black", bgr, border_tag(data.border, bgr), size, scale_tag()), outline_bgr, text_bgr)
         local chars = utf8_chars(text)
-        local total_w = #chars * size * 0.62
+        local step = size * 0.62 + letter_spacing()
+        local total_w = #chars * step
         local start_x = base_x - total_w / 2
         if data.pos_h == "left" then start_x = base_x
         elseif data.pos_h == "right" then start_x = base_x - total_w end
 
         for i, ch in ipairs(chars) do
             if ch ~= " " then
-                local cx = start_x + (i - 1) * size * 0.62
+                local cx = start_x + (i - 1) * step
                 local dy = math.sin(t * data.speed * 2 + i * 0.5) * (size * 0.22)
                 ass:new_event()
                 ass:pos(cx, base_y + dy)
@@ -1029,6 +1073,85 @@ function draw_marquee_impl()
             ass:append(string.format("{\\an%d%s\\clip(0,%d,%d,%d)}", an, scale_tag(), sy, screen_w, sy + sh) .. line)
         end
 
+    elseif data.effect == "tracking_in" then
+        -- Giãn chữ khép vào (kiểu typo quảng cáo): các chữ cách xa nhau, mờ, rồi khép dần về đúng
+        -- khoảng cách đã chọn và rõ hẳn. Chỉ đổi \\fsp + độ mờ của cả dòng, không vẽ từng ký tự.
+        local dur = math.max(0.5, 1.9 - data.speed * 0.13)
+        local ph = anim_phase(now, dur, 2.6)
+        local p = math.min(1, math.max(0, ph / dur))
+        local e = 1 - (1 - p) ^ 3
+        local size = tonumber(data.size) or 80
+        local sp = math.floor(letter_spacing() + size * 0.9 * (1 - e) + 0.5)
+        local a = math.floor((1 - math.min(1, p * 1.6)) * 0xFF / 8 + 0.5) * 8
+        if a > 0xFF then a = 0xFF end
+        local line = apply_border_style(data.ass, outline_bgr, text_bgr)
+        ass:pos(base_x, base_y)
+        ass:append(string.format("{\\an%d%s}", an, scale_tag())
+            .. inject_after_header(line, string.format("\\fsp%d\\alpha&H%02X&", sp, mix_alpha(a, vis))))
+
+    elseif data.effect == "stamp" then
+        -- Đóng dấu: chữ to gấp 3 rơi đập xuống đúng chỗ (nhanh dần), nảy nhẹ khi chạm rồi đứng yên.
+        local dur = math.max(0.18, 0.5 - data.speed * 0.03)
+        local ph = anim_phase(now, dur + 0.12, 2.6)
+        local s, a = 100, 0
+        if ph < dur then
+            local p = math.max(0, ph / dur)
+            s = 100 + 220 * (1 - p * p)
+            a = math.floor((1 - math.min(1, p * 2.5)) * 0xC0 / 8 + 0.5) * 8
+        elseif ph < dur + 0.12 then
+            s = 100 - 7 * math.sin((ph - dur) / 0.12 * math.pi)
+        end
+        s = math.floor(s / 2 + 0.5) * 2
+        ass:pos(base_x, base_y)
+        ass:append(string.format("{\\an%d%s\\alpha&H%02X&}", an, scale_tag(s, s), mix_alpha(a, vis))
+            .. apply_border_style(data.ass, outline_bgr, text_bgr))
+
+    elseif data.effect == "word_pop" then
+        -- Từng từ bật ra: từ trái sang phải, mỗi từ phóng từ nhỏ lên hơi quá cỡ rồi về đúng cỡ.
+        local nw = math.max(1, count_words())
+        local per = math.max(0.1, 0.45 - data.speed * 0.03)
+        local pop = 0.32
+        local total = (nw - 1) * per + pop
+        local ph = anim_phase(now, total, 2.6)
+        local bsx, bsy = scale_values()
+        local header = apply_border_style(data.ass:match("^{[^}]-}") or "{}", outline_bgr, text_bgr)
+        -- Bề ngang mỗi từ giữ nguyên ngay từ đầu (từ chưa ra thì trong suốt) để cả dòng không xô
+        -- lệch khi từng từ hiện; từ đang bật chỉ giãn dọc vượt cỡ rồi về + rõ dần.
+        local line = build_char_event(header, vis, function(k, ch, w)
+            local p = (ph - (w - 1) * per) / pop
+            if p <= 0 then return 0xFF, ch, string.format("\\fscx%.0f\\fscy0", bsx) end
+            if p >= 1 then return 0, ch, string.format("\\fscx%.0f\\fscy%.0f", bsx, bsy) end
+            local q = p - 1
+            local f = 1 + 2.70158 * q ^ 3 + 1.70158 * q ^ 2  -- vượt cỡ ~10% rồi về
+            f = math.floor(f * 50 + 0.5) / 50
+            local a = math.floor((1 - math.min(1, p * 2)) * 0xC0 / 16 + 0.5) * 16
+            return a, ch, string.format("\\fscx%.0f\\fscy%.0f", bsx, bsy * f)
+        end)
+        if text_bgr then line = line:gsub("\\c" .. hex_to_ass_bgr(data.color), "\\c" .. text_bgr) end
+        ass:pos(base_x, base_y)
+        ass:append(string.format("{\\an%d%s}", an, scale_tag()) .. line)
+
+    elseif data.effect == "grow_up" then
+        -- Chữ mọc lên: từng chữ cao dần từ chân lên (giãn dọc 0 -> 100%), lần lượt trái sang phải.
+        local n = math.max(1, count_chars())
+        local per = math.max(0.03, 0.11 - data.speed * 0.008)
+        local grow = 0.28
+        local total = (n - 1) * per + grow
+        local ph = anim_phase(now, total, 2.6)
+        local bsx, bsy = scale_values()
+        local header = apply_border_style(data.ass:match("^{[^}]-}") or "{}", outline_bgr, text_bgr)
+        local line = build_char_event(header, vis, function(k, ch)
+            local p = (ph - (k - 1) * per) / grow
+            if p <= 0 then return 0xFF, ch, string.format("\\fscx%.0f\\fscy0", bsx) end
+            if p >= 1 then return 0, ch, string.format("\\fscx%.0f\\fscy%.0f", bsx, bsy) end
+            local e = 1 - (1 - p) ^ 2
+            e = math.floor(e * 20 + 0.5) / 20
+            return 0, ch, string.format("\\fscx%.0f\\fscy%.0f", bsx, bsy * e)
+        end)
+        if text_bgr then line = line:gsub("\\c" .. hex_to_ass_bgr(data.color), "\\c" .. text_bgr) end
+        ass:pos(base_x, base_y)
+        ass:append(string.format("{\\an%d%s}", an, scale_tag()) .. line)
+
     else -- static
         ass:pos(base_x, base_y)
         ass:append(string.format("{\\an%d%s}", an, scale_tag()) .. inject_fade(apply_border_style(data.ass, outline_bgr, text_bgr)))
@@ -1040,7 +1163,8 @@ function draw_marquee_impl()
 
     if is_standby_background() then append_standby_footer(ass) end
     local out_text = ass.text
-    if vis < 1 and data.effect ~= "chase" and data.effect ~= "decode" then
+    if vis < 1 and data.effect ~= "chase" and data.effect ~= "decode"
+            and data.effect ~= "word_pop" and data.effect ~= "grow_up" then
         local tag = string.format("{\\alpha&H%02X&}", mix_alpha(0, vis))
         out_text = out_text:gsub("({\\pos%([^)]*%)})", "%1" .. tag)
     end

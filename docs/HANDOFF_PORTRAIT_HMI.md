@@ -143,6 +143,20 @@ khoảng 1/3 giữa là hình -> LED không full. PIP bị y hệt (khung bị b
   Kiểu viền ◀ ▶ và Cỡ viền − +; lệnh `text_bd-/+`, `text_bs-/+`. Bảng HMI đang mở tự vẽ lại khi
   bấm từ web.
 
+### Khoảng cách chữ + 4 kiểu chữ typo
+- `letter_spacing` (−10..60 px, mặc định 0) thêm `\fsp` vào khối thẻ đầu của chuỗi ASS
+  (`build_ass_string`), nên mọi hiệu ứng dùng chung. Lua: `letter_spacing()` cộng vào bước chữ của
+  `char_pop` và vào `text_span()`.
+- Web tab Chữ VJ: hàng Cỡ chữ + Khoảng cách chữ − / + (bước 2). Web tab Điều khiển: hàng
+  KHOẢNG CÁCH CHỮ − +, lệnh `text_sp-/+`. HMI bảng CHỮ VJ: hàng Hiệu ứng ◀ ▶ + Cách chữ − +
+  (ghi cùng lần với viền qua `save_border_later`, 400 ms). Tên hiệu ứng/viền dài tự thu cỡ chữ.
+- Hiệu ứng mới: `tracking_in` giãn chữ khép vào (đổi \fsp + \alpha của cả dòng, chèn bằng
+  `inject_after_header`), `stamp` đóng dấu (scale 320% → 100% nhanh dần, nảy nhẹ), `word_pop`
+  từng từ bật (giãn dọc vượt cỡ rồi về, bề ngang từ giữ nguyên nên dòng không xô), `grow_up` chữ
+  mọc lên (từng chữ \fscy 0 → 100). Hai cái sau dùng `build_char_event` (char_fn giờ nhận số từ và
+  trả thêm thẻ riêng từng ký tự; `scale_values()` cho cỡ gốc). Tất cả chạy 1 lần rồi giữ 2,6 giây
+  (`anim_phase`); chế độ VÀO/RA thì chạy 1 lần lúc bấm VÀO. Giới hạn ~30 lần/giây như chase.
+
 ## 3. Cách kiểm tra trên Pi + LED
 
 1. `git fetch && git checkout fix/portrait-led-full`, khởi động lại service
@@ -168,6 +182,7 @@ khoảng 1/3 giữa là hình -> LED không full. PIP bị y hệt (khung bị b
 14. Web tab Điều khiển trên điện thoại: đổi thư mục, chạm bài trong danh sách, tạm dừng, VÀO / RA,
     tên tiếp theo, âm lượng; màn cảm ứng và LED đổi theo trong khoảng 1 giây.
 15. Chữ VJ: thử 6 hiệu ứng mới và cỡ viền − + (HMI và web), mỗi cái bấm FPS/CPU khi đang phát
+16. Khoảng cách chữ − + (HMI, web) và 4 kiểu typo mới; với `word_pop` / `grow_up` xem CPU khi tên dài
     video 1080p; glitch và quét sáng là 2 cái tốn nhất.
 
 ## 4. Chưa xác minh
