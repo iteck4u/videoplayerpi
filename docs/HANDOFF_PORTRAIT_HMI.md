@@ -175,6 +175,9 @@ khoảng 1/3 giữa là hình -> LED không full. PIP bị y hệt (khung bị b
 - Hiệu ứng, viền, khoảng cách chữ, vị trí, tự bù rộng vẫn dùng chung phần Kiểu chữ.
 - Xếp ngang: mỗi dòng (trừ dòng đầu) có ô "Cùng hàng với dòng trên" (`join`). Python nối bằng `\h` thay `\N`, `text_lines` có `j = true`; Lua `build_char_event` nối bằng `\h`, `wave_layout` gom các đoạn cùng hàng (`lines[r].segs`) và đo vị trí chữ trên cả hàng.
 - Mặc định các dòng để trống chữ (tránh bật nhầm tên đám trước), web hiện gợi ý mờ: Lễ Thành Hôn / Tên chú rể / ღ / Tên cô dâu / Ngày cưới; tên chú rể, tim, tên cô dâu mặc định cùng 1 hàng. Nút "Xoá chữ, giữ kiểu" xoá chữ mọi dòng, giữ phông/cỡ/màu.
+- Co giãn từng dòng (bù màn LED sai tỉ lệ): `sx` / `sy` (%, 20–300, mặc định 100). Python ghi thẻ riêng `\lsxN\lsyN` vào `ass` (libass bỏ qua), `text_lines` có `sx`/`sy`. Lua `apply_line_scale()` đổi ra `\fscx`/`\fscy` = co chung × co dòng lúc vẽ (cả khi đo chữ cho lượn sóng), nhân luôn các `\fscx`/`\fscy` của hiệu ứng từng chữ.
+- Dời vị trí từng hàng (chỉ trên web): `ox` / `oy` (px, ±1920 / ±1080). Lấy theo dòng đầu hàng, các dòng "cùng hàng" đi theo (nhóm). Python ghi `\lpxN\lpyN` ở đầu hàng, `text_lines` có `ox`/`oy` (cả dòng cùng hàng). Lua `apply_row_offsets()` (chỉ lúc gửi OSD, không lúc đo) tách event thành vài bản giống hệt, mỗi bản chỉ hiện các hàng cùng độ dời (hàng khác `\alpha&HFF&`, giữ đúng trạng thái mờ dần), cộng độ dời vào `\pos` và `\clip`/`\iclip`. Không hàng nào dời thì không tách.
+- Kèm sửa: Cầu vồng giờ vẽ từ `ass` (đúng tên đang chọn, đủ dòng/phông/cỡ) thay vì `text_raw`; Gõ chữ giữ xuống dòng của bố cục nhiều dòng.
 
 ## 3. Cách kiểm tra trên Pi + LED
 
@@ -203,7 +206,7 @@ khoảng 1/3 giữa là hình -> LED không full. PIP bị y hệt (khung bị b
 15. Chữ VJ: thử 6 hiệu ứng mới và cỡ viền − + (HMI và web), mỗi cái bấm FPS/CPU khi đang phát
 16. Khoảng cách chữ − + (HMI, web) và 4 kiểu typo mới; với `word_pop` / `grow_up` xem CPU khi tên dài
 17. Lượn sóng: chữ phải xếp giống hệt chữ tĩnh (thử cả bố cục tiêu đề + tên); xem `mpv --version` (cần 0.33 trở lên để đo chữ thật)
-18. Phông cưới: chọn bố cục, đổi phông/cỡ/màu từng dòng, thêm/xoá/đổi chỗ dòng, Lưu; xem LED với Đứng yên, Lượn sóng, Từng từ bật. Phông phải có trên Pi (danh sách phông của web), không có thì libass tự thay phông khác; thử tick "Cùng hàng với dòng trên" và nút "Xoá chữ, giữ kiểu"
+18. Phông cưới: chọn bố cục, đổi phông/cỡ/màu từng dòng, thêm/xoá/đổi chỗ dòng, Lưu; xem LED với Đứng yên, Lượn sóng, Từng từ bật. Phông phải có trên Pi (danh sách phông của web), không có thì libass tự thay phông khác; thử tick "Cùng hàng với dòng trên" và nút "Xoá chữ, giữ kiểu"; chỉnh Ngang % / Dọc % một dòng (chỉ dòng đó co giãn) và Dời ngang / dọc một hàng (cả nhóm cùng hàng đi theo), xem với Đứng yên, Lượn sóng, Chạy đuổi, Mờ dần VÀO/RA, Cầu vồng
     video 1080p; glitch và quét sáng là 2 cái tốn nhất.
 
 ## 4. Chưa xác minh

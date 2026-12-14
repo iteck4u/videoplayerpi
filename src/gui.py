@@ -331,6 +331,8 @@ def current_name(cfg):
 
 # Phông cưới: mỗi dòng tự chọn chữ, phông, cỡ (px) và màu. Phông "" = theo phông chung.
 WEDDING_MAX_LINES = 8
+WEDDING_SCALE_MIN, WEDDING_SCALE_MAX = 20, 300
+WEDDING_OFFSET_X, WEDDING_OFFSET_Y = 1920, 1080   # dời vị trí hàng (px), ± tối đa
 # Mặc định để trống chữ (tránh bật nhầm tên của đám trước); web hiện gợi ý mờ cho từng dòng.
 # Tên chú rể, tim, tên cô dâu xếp ngang cùng 1 hàng.
 DEFAULT_WEDDING_LINES = [
@@ -358,30 +360,39 @@ def sanitize_wedding_lines(raw):
                     "font": clean_font_name(item.get("font", "")),
                     "size": safe_int(item.get("size", 80), 80, lo=10, hi=300),
                     "color": color if HEX_COLOR_RE.match(color) else "#ffffff",
+                    # Co ngang / dọc riêng của dòng (%), bù màn LED sai tỉ lệ; nhân thêm co chung.
+                    "sx": safe_int(item.get("sx", 100), 100, lo=WEDDING_SCALE_MIN, hi=WEDDING_SCALE_MAX),
+                    "sy": safe_int(item.get("sy", 100), 100, lo=WEDDING_SCALE_MIN, hi=WEDDING_SCALE_MAX),
+                    # Dời vị trí cả hàng (px, + là sang phải / xuống). Dòng "cùng hàng" đi theo hàng.
+                    "ox": safe_int(item.get("ox", 0), 0, lo=-WEDDING_OFFSET_X, hi=WEDDING_OFFSET_X),
+                    "oy": safe_int(item.get("oy", 0), 0, lo=-WEDDING_OFFSET_Y, hi=WEDDING_OFFSET_Y),
                     # Cùng hàng với dòng trên (xếp ngang), dòng đầu thì bỏ qua.
                     "join": bool(item.get("join")) and len(out) > 0})
     return out
 
 def compose_text_lines(cfg):
-    """[(chữ, cỡ px, màu hex, phông hoặc "", cùng hàng dòng trên)] theo bố cục đang chọn."""
+    """[(chữ, cỡ px, màu hex, phông hoặc "", cùng hàng dòng trên, co ngang %, co dọc %, dời x, dời y)]
+    theo bố cục. Độ dời là của cả hàng (lấy từ dòng đầu hàng)."""
     name = current_name(cfg)
     color = cfg.get("color", "#00ffff")
     size = safe_int(cfg.get("size", 80), 80, lo=10, hi=300)
     if cfg.get("layout") == "wedding":
-        lines = []
+        lines, row_off = [], (0, 0)
         for x in sanitize_wedding_lines(cfg.get("wedding_lines")):
-            if x["t"].strip(): lines.append((x["t"], x["size"], x["color"], x["font"], x["join"] and bool(lines)))
-        return lines or [(" ", size, color, "", False)]
+            if not x["join"]: row_off = (x["ox"], x["oy"])
+            if x["t"].strip(): lines.append((x["t"], x["size"], x["color"], x["font"], x["join"] and bool(lines),
+                                             x["sx"], x["sy"]) + row_off)
+        return lines or [(" ", size, color, "", False, 100, 100, 0, 0)]
     if cfg.get("layout") == "title_name":
         pct = safe_int(cfg.get("title_size_pct", 45), 45, lo=20, hi=100)
         small = max(8, round(size * pct / 100))
         tcolor = cfg.get("title_color", "#ffffff")
         lines = []
-        if str(cfg.get("title_text", "")).strip(): lines.append((str(cfg["title_text"]).strip(), small, tcolor, "", False))
-        lines.append((name, size, color, "", False))
-        if str(cfg.get("sub_text", "")).strip(): lines.append((str(cfg["sub_text"]).strip(), small, tcolor, "", False))
+        if str(cfg.get("title_text", "")).strip(): lines.append((str(cfg["title_text"]).strip(), small, tcolor, "", False, 100, 100, 0, 0))
+        lines.append((name, size, color, "", False, 100, 100, 0, 0))
+        if str(cfg.get("sub_text", "")).strip(): lines.append((str(cfg["sub_text"]).strip(), small, tcolor, "", False, 100, 100, 0, 0))
         return lines
-    return [(ln, size, color, "", False) for ln in name.replace("\r", "").split("\n")]
+    return [(ln, size, color, "", False, 100, 100, 0, 0) for ln in name.replace("\r", "").split("\n")]
 
 def compose_text_fields(cfg):
     """Tính lại các field dẫn xuất ("ass", "display_text", "text_lines") từ cấu hình chữ.
@@ -397,18 +408,25 @@ def compose_text_fields(cfg):
     bsize = safe_int(cfg.get("border_size", -1), -1, lo=-1, hi=BORDER_SIZE_MAX)
     bcolor = cfg.get("border_color", "#ff0000")
     lsp = safe_int(cfg.get("letter_spacing", 0), 0, lo=LETTER_SPACING_MIN, hi=LETTER_SPACING_MAX)
-    if len(lines) == 1 and lines[0][1] == size and not lines[0][3]:
+    if len(lines) == 1 and lines[0][1] == size and not lines[0][3] and lines[0][5] == 100 and lines[0][6] == 100 \
+            and not lines[0][7] and not lines[0][8]:
         ass = build_ass_string(font, color, size, border, lines[0][0], bsize, bcolor, lsp)
     else:
         head = build_ass_string(font, color, size, border, "", bsize, bcolor, lsp)
         head = head[:head.index("}") + 1]
         parts = []
-        for i, (txt, fs, col, fn, join) in enumerate(lines):
+        has_ls = any(x[5] != 100 or x[6] != 100 for x in lines)
+        has_off = any(x[7] or x[8] for x in lines)
+        for i, (txt, fs, col, fn, join, lsx, lsy, ox, oy) in enumerate(lines):
             # Mỗi dòng ghi rõ màu (ASS giữ màu dòng trước sang dòng sau). Màu chung của chữ được
             # marquee.lua thay bằng màu cầu vồng khi bật "cầu vồng tự động". Phông riêng của dòng
             # (phông cưới) ghi \\fn cho dòng đó; dòng không chọn phông ghi lại phông chung.
             ftag = f"\\fn{fn or font}" if any(x[3] for x in lines) else ""
             ctag = f"\\c{hex_to_ass_color(col, color)}"
+            # Co ngang/dọc riêng: \\lsx\\lsy là thẻ riêng, marquee.lua đổi ra \\fscx\\fscy × co chung.
+            if has_ls: ctag += f"\\lsx{lsx}\\lsy{lsy}"
+            # Dời cả hàng: \\lpx\\lpy ở đầu hàng, marquee.lua tách hàng ra event riêng rồi cộng vào \\pos.
+            if has_off and not join: ctag += f"\\lpx{ox}\\lpy{oy}"
             # Dòng "cùng hàng" nối ngang sau dòng trên, cách 1 khoảng trắng; còn lại xuống dòng.
             sep = "" if i == 0 else ("\\h" if join else "\\N")
             parts.append(f"{sep}{{{ftag}\\fs{fs}{ctag}}}{ass_escape(txt)}")
@@ -416,9 +434,13 @@ def compose_text_fields(cfg):
     cfg["ass"] = ass
     cfg["display_text"] = "".join(("" if i == 0 else (" " if x[4] else "\n")) + x[0] for i, x in enumerate(lines))
     has_fn = any(x[3] for x in lines)
+    has_ls = any(x[5] != 100 or x[6] != 100 for x in lines)
+    has_off = any(x[7] or x[8] for x in lines)
     cfg["text_lines"] = [dict({"t": t, "fs": fs, "c": hex_to_ass_color(c, color)},
-                              **({"fn": fn or font} if has_fn else {}), **({"j": True} if join else {}))
-                         for t, fs, c, fn, join in lines]
+                              **({"fn": fn or font} if has_fn else {}), **({"j": True} if join else {}),
+                              **({"sx": lsx, "sy": lsy} if has_ls else {}),
+                              **({"ox": ox, "oy": oy} if has_off else {}))
+                         for t, fs, c, fn, join, lsx, lsy, ox, oy in lines]
     return cfg
 
 def save_config_fields(updates, recompose=False):
@@ -1245,6 +1267,16 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     .wd-add { margin:2px 0 14px; background:#0e7490; }
     .wd-row .wd-jl { display:flex; align-items:center; gap:8px; margin:10px 0 0; text-transform:none; font-size:13.5px; color:#c7d2e6; letter-spacing:0; cursor:pointer; }
     .wd-row .wd-jl input { width:22px; height:22px; min-height:0; margin:0; flex:0 0 22px; accent-color:#22d3ee; }
+    .wd-row .wd-sc { display:flex; gap:8px; margin-top:8px; }
+    .wd-row .wd-sc > div { flex:1 1 0; min-width:0; }
+    .wd-row .wd-sc span { display:block; font-size:11.5px; font-weight:700; color:#8b9bb8; margin-bottom:4px; }
+    .wd-row .wd-sc .stepper { margin:0; }
+    .wd-row .wd-sc .stepper button { width:38px; flex:0 0 38px; }
+    .wd-row .wd-sc .stepper input { min-width:0; font-size:16px; padding:8px 4px; }
+    .wd-row .wd-pos span { color:#67e8f9; }
+    .wd-row .wd-pos-note { display:none; font-size:12px; color:#8b9bb8; margin-top:8px; }
+    .wd-row.joined .wd-pos { display:none; }
+    .wd-row.joined .wd-pos-note { display:block; }
     .wd-clear { background:#3b2433; color:#fda4af; }
     .wd-row.joined { border-left:4px solid #22d3ee; margin-left:14px; }
     .stepper input { margin:0; text-align:center; font-size:18px; }
@@ -1428,13 +1460,28 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         });
         return h;
     }
+    function wdClamp(v) { return Math.max(___WD_SMIN___, Math.min(___WD_SMAX___, parseInt(v, 10) || 100)); }
+    function wdScale(btn, delta) {
+        const el = btn.parentNode.querySelector('input');
+        el.value = wdClamp((parseInt(el.value, 10) || 100) + delta);
+    }
+    function wdOff(v, lim) { return Math.max(-lim, Math.min(lim, parseInt(v, 10) || 0)); }
+    function wdNudge(btn, delta) {  // dời vị trí: bước 10 px
+        const el = btn.parentNode.querySelector('input');
+        const lim = parseInt(el.getAttribute('max'), 10) || 1920;
+        el.value = wdOff((parseInt(el.value, 10) || 0) + delta, lim);
+    }
     function wdRead() {
         return Array.from(document.querySelectorAll('#wd_rows .wd-row')).map(r => ({
             t: r.querySelector('.wd-t').value,
             font: r.querySelector('.wd-f').value,
             size: Math.max(10, Math.min(300, parseInt(r.querySelector('.wd-s').value, 10) || 80)),
             color: r.querySelector('.wd-c').value,
-            join: r.querySelector('.wd-j').checked
+            join: r.querySelector('.wd-j').checked,
+            sx: wdClamp(r.querySelector('.wd-sx').value),
+            sy: wdClamp(r.querySelector('.wd-sy').value),
+            ox: wdOff(r.querySelector('.wd-ox').value, ___WD_OX___),
+            oy: wdOff(r.querySelector('.wd-oy').value, ___WD_OY___)
         }));
     }
     const WD_HINTS = ['Lễ Thành Hôn', 'Tên chú rể', 'ღ', 'Tên cô dâu', 'Ngày cưới'];
@@ -1455,11 +1502,24 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 + '<div class="stepper"><button type="button" onclick="wdStep(' + i + ',-5)">−</button>'
                 + '<input type="number" class="wd-s" min="10" max="300"><button type="button" onclick="wdStep(' + i + ',5)">+</button></div>'
                 + '<input type="color" class="wd-c" title="Màu dòng"></div>'
+                + '<div class="wd-sc"><div><span>Ngang %</span><div class="stepper"><button type="button" onclick="wdScale(this,-5)">−</button>'
+                + '<input type="number" class="wd-sx" min="___WD_SMIN___" max="___WD_SMAX___"><button type="button" onclick="wdScale(this,5)">+</button></div></div>'
+                + '<div><span>Dọc %</span><div class="stepper"><button type="button" onclick="wdScale(this,-5)">−</button>'
+                + '<input type="number" class="wd-sy" min="___WD_SMIN___" max="___WD_SMAX___"><button type="button" onclick="wdScale(this,5)">+</button></div></div></div>'
+                + '<div class="wd-sc wd-pos"><div><span>Dời ngang (px)</span><div class="stepper"><button type="button" onclick="wdNudge(this,-10)">←</button>'
+                + '<input type="number" class="wd-ox" min="-___WD_OX___" max="___WD_OX___"><button type="button" onclick="wdNudge(this,10)">→</button></div></div>'
+                + '<div><span>Dời dọc (px)</span><div class="stepper"><button type="button" onclick="wdNudge(this,-10)">↑</button>'
+                + '<input type="number" class="wd-oy" min="-___WD_OY___" max="___WD_OY___"><button type="button" onclick="wdNudge(this,10)">↓</button></div></div></div>'
+                + '<div class="wd-pos-note">Vị trí dời theo cả hàng (chỉnh ở dòng đầu hàng).</div>'
                 + (i > 0 ? '<label class="wd-jl"><input type="checkbox" class="wd-j" onchange="this.closest(\\'.wd-row\\').classList.toggle(\\'joined\\', this.checked)"> Cùng hàng với dòng trên (xếp ngang)</label>'
                          : '<input type="checkbox" class="wd-j" style="display:none">');
             d.querySelector('.wd-t').value = ln.t || '';
             d.querySelector('.wd-s').value = ln.size || 80;
             d.querySelector('.wd-j').checked = i > 0 && !!ln.join;
+            d.querySelector('.wd-sx').value = ln.sx || 100;
+            d.querySelector('.wd-sy').value = ln.sy || 100;
+            d.querySelector('.wd-ox').value = ln.ox || 0;
+            d.querySelector('.wd-oy').value = ln.oy || 0;
             if (i > 0 && ln.join) d.classList.add('joined');
             d.querySelector('.wd-c').value = /^#[0-9a-fA-F]{6}$/.test(ln.color || '') ? ln.color : '#ffffff';
             box.appendChild(d);
@@ -1481,7 +1541,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         const l = wdRead();
         if (l.length >= WD_MAX) return;
         const last = l[l.length - 1] || {font: '', size: 80, color: '#ffffff'};
-        l.push({t: '', font: last.font, size: last.size, color: last.color, join: false});
+        l.push({t: '', font: last.font, size: last.size, color: last.color, join: false, sx: last.sx || 100, sy: last.sy || 100, ox: 0, oy: 0});
         wdRender(l);
         const ts = document.querySelectorAll('#wd_rows .wd-t'); if (ts.length) ts[ts.length - 1].focus();
     }
@@ -1919,7 +1979,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                             <div><button type="button" id="wd_add" class="btn wd-add" onclick="wdAdd()">+ Thêm dòng</button></div>
                             <div><button type="button" class="btn wd-add wd-clear" onclick="wdClearText()">Xoá chữ, giữ kiểu</button></div>
                         </div>
-                        <p class="hint">Mỗi dòng chọn phông, cỡ chữ (px) và màu riêng. Tick "Cùng hàng với dòng trên" để xếp ngang (vd tên chú rể ♥ tên cô dâu). Dòng để trống sẽ bị bỏ qua. Hiệu ứng, viền, khoảng cách chữ và vị trí vẫn theo phần Kiểu chữ. Bố cục này không dùng ô Nội dung chữ và danh sách tên.</p>
+                        <p class="hint">Mỗi dòng chọn phông, cỡ chữ (px) và màu riêng. Tick "Cùng hàng với dòng trên" để xếp ngang (vd tên chú rể ♥ tên cô dâu). Ngang % / Dọc % co giãn riêng dòng đó khi màn LED sai tỉ lệ (100 = chuẩn). Dời ngang / dọc (px) xê dịch cả hàng (→ sang phải, ↓ xuống; 0 = chỗ cũ), các dòng cùng hàng đi theo nhau. Dòng để trống sẽ bị bỏ qua. Hiệu ứng, viền, khoảng cách chữ và vị trí chung vẫn theo phần Kiểu chữ. Bố cục này không dùng ô Nội dung chữ và danh sách tên.</p>
                         <textarea id="wedding_lines" style="display:none">___VAL_WEDDING___</textarea>
                     </div>
                     <div id="list_box" class="sub" style="display:___LIST_BOX_DISPLAY___;">
@@ -2247,7 +2307,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                         <li><b>Thêm 6 hiệu ứng chữ</b>: thở sáng, neon chập chờn, quét sáng, mở từ giữa, lật chữ, nhiễu glitch.</li>
                         <li><b>Cỡ viền</b>: chỉnh − / + từ 0 đến 20 px, thêm viền màu tự chọn, viền + bóng dài, bóng mềm.</li>
                         <li><b>Khoảng cách chữ</b>: chỉnh − / + (−10 đến 60 px) trên web và màn cảm ứng.</li>
-                        <li><b>Phông cưới</b>: bố cục mới, mỗi dòng tự chọn phông, cỡ chữ và màu; xếp ngang cùng hàng; thêm, xoá, đổi chỗ dòng; mặc định để trống chữ.</li>
+                        <li><b>Phông cưới</b>: bố cục mới, mỗi dòng tự chọn phông, cỡ chữ và màu; xếp ngang cùng hàng; thêm, xoá, đổi chỗ dòng; mặc định để trống chữ; co ngang / dọc từng dòng (bù màn LED sai tỉ lệ) và dời vị trí từng hàng trên web.</li>
                         <li><b>4 kiểu chữ typo</b>: giãn chữ khép vào, đóng dấu, từng từ bật ra, chữ mọc lên.</li>
                         <li>Chế độ "Theo tỉ lệ màn LED": chỉnh tỉ lệ màn (vd 2×3, 3×2,5) trên web và màn cảm ứng, luôn phủ kín output 1920×1080; tự xoay video quay dọc bằng điện thoại.</li>
                         <li>Chữ VJ: chase sáng từng chữ, giải mã chữ, bấm VÀO/RA trên màn cảm ứng, bố cục tiêu đề + tên + dòng phụ, danh sách tên bấm TIẾP/LÙI.</li>
@@ -2588,6 +2648,8 @@ class WebHandler(BaseHTTPRequestHandler):
         html = html.replace("___WEDDING_BOX_DISPLAY___", "block" if _layout == "wedding" else "none")
         html = html.replace("___TEXT_MAIN_DISPLAY___", "none" if _layout == "wedding" else "block")
         html = html.replace("___WD_MAX___", str(WEDDING_MAX_LINES))
+        html = html.replace("___WD_SMIN___", str(WEDDING_SCALE_MIN)).replace("___WD_SMAX___", str(WEDDING_SCALE_MAX))
+        html = html.replace("___WD_OX___", str(WEDDING_OFFSET_X)).replace("___WD_OY___", str(WEDDING_OFFSET_Y))
         html = html.replace("___VAL_WEDDING___", html_escape(json.dumps(
             sanitize_wedding_lines(config.get('wedding_lines')), ensure_ascii=False)))
         html = html.replace("___VAL_TITLE_TEXT___", html_escape(config.get('title_text', '')))

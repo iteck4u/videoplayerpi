@@ -241,11 +241,116 @@ local last_osd_text = nil
 local last_osd_w = nil
 local last_osd_h = nil
 
+-- Co ngang/dọc riêng từng dòng (Phông cưới): Python ghi \lsxN\lsyN (thẻ libass bỏ qua) ở đầu
+-- dòng. Trước khi vẽ, đổi thành \fscx/\fscy = co chung của event × N%. Các \fscx/\fscy ghi riêng
+-- từng chữ (hiệu ứng mọc chữ, từng từ bật...) sau đó cũng nhân theo dòng đang đứng.
+local function apply_line_scale_event(ev)
+    if not ev:find("\\ls[xy]") then return ev end
+    local bx, by, lx, ly, seen = 100, 100, 100, 100, false
+    return (ev:gsub("\\(%a+)(%-?[%d%.]+)", function(tag, val)
+        local v = tonumber(val)
+        if not v then return nil end
+        if tag == "lsx" then seen = true; lx = v; return string.format("\\fscx%.0f", bx * lx / 100) end
+        if tag == "lsy" then seen = true; ly = v; return string.format("\\fscy%.0f", by * ly / 100) end
+        if tag == "fscx" then
+            if seen then return string.format("\\fscx%.0f", v * lx / 100) end
+            bx = v
+        elseif tag == "fscy" then
+            if seen then return string.format("\\fscy%.0f", v * ly / 100) end
+            by = v
+        end
+        return nil
+    end))
+end
+
+local function apply_line_scale(text)
+    if not text or not text:find("\\ls[xy]") then return text end
+    return (text:gsub("[^\n]+", apply_line_scale_event))
+end
+
+-- Dịch vị trí riêng từng hàng (Phông cưới): đầu mỗi hàng có \lpxN\lpyN (px, thẻ libass bỏ qua).
+-- Một event nhiều hàng không dời được từng hàng, nên tách thành vài event giống hệt nhau (giữ đúng
+-- bố cục), mỗi event chỉ hiện các hàng cùng độ dịch (hàng khác \alpha trong suốt) và cộng độ dịch
+-- vào \pos / \clip. Không hàng nào dịch thì không tách -> không tốn thêm.
+local function row_visible(row)
+    local plain = row:gsub("{[^}]*}", ""):gsub("\\h", ""):gsub("%s", "")
+    return plain ~= ""
+end
+
+local function apply_row_offsets_event(ev)
+    if not ev:find("\\lp[xy]") then return ev end
+    local rows, offs, groups, order = {}, {}, {}, {}
+    for row in (ev .. "\\N"):gmatch("(.-)\\N") do rows[#rows + 1] = row end
+    local any = false
+    for i, row in ipairs(rows) do
+        local dx = tonumber(row:match("\\lpx(%-?%d+)")) or 0
+        local dy = tonumber(row:match("\\lpy(%-?%d+)")) or 0
+        if dx ~= 0 or dy ~= 0 then any = true end
+        offs[i] = { dx, dy }
+        if row_visible(row) then
+            local key = dx .. "," .. dy
+            if not groups[key] then groups[key] = { dx = dx, dy = dy, rows = {} }; order[#order + 1] = key end
+            groups[key].rows[i] = true
+        end
+    end
+    if not any then return ev end
+    -- trạng thái \alpha / \4a gốc ở đầu từng hàng, để hàng được hiện khôi phục đúng (mờ dần, VÀO/RA...)
+    local start_alpha, a, a4 = {}, "&H00&", nil
+    for i, row in ipairs(rows) do
+        start_alpha[i] = { a, a4 }
+        for tag, val in row:gmatch("\\(%w+)(&H%x+&)") do
+            if tag == "alpha" then a = val; a4 = nil elseif tag == "4a" then a4 = val end
+        end
+    end
+    local out = {}
+    for _, key in ipairs(order) do
+        local g = groups[key]
+        local parts = {}
+        for i, row in ipairs(rows) do
+            if g.rows[i] then
+                local sa = start_alpha[i]
+                local restore = "{\\alpha" .. sa[1] .. (sa[2] and ("\\4a" .. sa[2]) or "") .. "}"
+                if i == 1 then
+                    parts[i] = row  -- hàng đầu mang luôn trạng thái gốc của event
+                else
+                    parts[i] = restore .. row
+                end
+            else
+                local hidden = row:gsub("\\alpha&H%x+&", "\\alpha&HFF&"):gsub("\\4a&H%x+&", "\\4a&HFF&")
+                if i == 1 then
+                    -- giữ khối thẻ đầu event (\an \pos ...) trước, rồi mới ẩn
+                    local head, rest = hidden:match("^({[^}]*})(.*)$")
+                    if head then parts[i] = head .. "{\\alpha&HFF&}" .. rest else parts[i] = "{\\alpha&HFF&}" .. hidden end
+                else
+                    parts[i] = "{\\alpha&HFF&}" .. hidden
+                end
+            end
+        end
+        local e = table.concat(parts, "\\N")
+        if g.dx ~= 0 or g.dy ~= 0 then
+            e = e:gsub("\\pos%(([%-%d%.]+),([%-%d%.]+)%)", function(x, y)
+                return string.format("\\pos(%.1f,%.1f)", tonumber(x) + g.dx, tonumber(y) + g.dy)
+            end)
+            e = e:gsub("\\(i?clip)%(([%-%d%.]+),([%-%d%.]+),([%-%d%.]+),([%-%d%.]+)%)", function(t, x1, y1, x2, y2)
+                return string.format("\\%s(%.0f,%.0f,%.0f,%.0f)", t, tonumber(x1) + g.dx, tonumber(y1) + g.dy,
+                    tonumber(x2) + g.dx, tonumber(y2) + g.dy)
+            end)
+        end
+        out[#out + 1] = e
+    end
+    return table.concat(out, "\n")
+end
+
+local function apply_row_offsets(text)
+    if not text or not text:find("\\lp[xy]") then return text end
+    return (text:gsub("[^\n]+", apply_row_offsets_event))
+end
+
 local function set_osd_ass_if_changed(text)
     if text == last_osd_text and screen_w == last_osd_w and screen_h == last_osd_h then
         return
     end
-    mp.set_osd_ass(screen_w, screen_h, text)
+    mp.set_osd_ass(screen_w, screen_h, apply_row_offsets(apply_line_scale(text)))
     last_osd_text = text
     last_osd_w = screen_w
     last_osd_h = screen_h
@@ -522,8 +627,16 @@ end
 
 -- Phông riêng của dòng (bố cục phông cưới). Không có thì để trống: dòng theo phông chung ở header.
 local function line_font_tag(line)
-    if type(line.fn) == "string" and line.fn ~= "" then return "\\fn" .. line.fn end
-    return ""
+    local t = ""
+    if type(line.fn) == "string" and line.fn ~= "" then t = "\\fn" .. line.fn end
+    -- co ngang/dọc riêng của dòng (đổi ra \fscx/\fscy lúc vẽ, xem apply_line_scale)
+    if line.ox or line.oy then  -- đầu hàng: độ dịch riêng của hàng (xem apply_row_offsets)
+        t = t .. string.format("\\lpx%d\\lpy%d", tonumber(line.ox) or 0, tonumber(line.oy) or 0)
+    end
+    if line.sx or line.sy then
+        t = t .. string.format("\\lsx%d\\lsy%d", tonumber(line.sx) or 100, tonumber(line.sy) or 100)
+    end
+    return t
 end
 
 local function display_text()
@@ -620,7 +733,7 @@ local function text_span(base_x)
         local fs = tonumber(line.fs) or 80
         local n = #utf8_chars(line.t or "")
         if li > 1 and line.j then row = row + fs * 0.3 else row = 0 end  -- dòng cùng hàng cộng nối tiếp
-        row = row + n * (fs * 0.62 + letter_spacing())
+        row = row + n * (fs * 0.62 * (tonumber(line.sx) or 100) / 100 + letter_spacing())
         w = math.max(w, row)
     end
     w = w * (tonumber(data.text_scale_x) or 100) / 100 * text_fit_factor_x()
@@ -643,7 +756,7 @@ local function ink_right(text)
         measure_ov.compute_bounds = true
     end
     measure_ov.res_x, measure_ov.res_y = screen_w, screen_h
-    measure_ov.data = text
+    measure_ov.data = apply_line_scale(text)
     local ok, r = pcall(function() return measure_ov:update() end)
     if ok and type(r) == "table" and r.x1 then return r.x1 end
     return nil
@@ -946,19 +1059,18 @@ function draw_marquee_impl()
         -- Đổi màu cầu vồng liên tục -> phải dựng lại tag màu mỗi khung hình, không dùng
         -- màu cố định đã "nướng" sẵn trong data.ass.
         local t = mp.get_time()
-        local size = tonumber(data.size) or 80
+        -- Dùng luôn data.ass (đúng chữ đang chọn, đủ dòng / phông / cỡ của bố cục nhiều dòng như
+        -- Phông cưới) rồi bỏ màu từng dòng, đặt 1 màu cầu vồng chung ở đầu.
         local hue = (t * data.speed * 40) % 360
         local bgr = text_bgr or hsv_to_ass_bgr(hue)
-        local text = data.text_raw or ""
-        local safe = text:gsub("\\", "\\\\"):gsub("{", "｛"):gsub("}", "｝"):gsub(" ", "\\h")
-        local style = apply_border_style(string.format("{\\fn%s\\c%s%s\\fs%d%s}", data.font or "Arial Black", bgr, border_tag(data.border, bgr), size, scale_tag()), outline_bgr, text_bgr)
+        local body = (data.ass or ""):gsub("\\1?c&H%x+&", "")
         ass:pos(base_x, base_y)
-        ass:append(string.format("{\\an%d}", an) .. style .. safe)
+        ass:append(string.format("{\\an%d%s\\c%s}", an, scale_tag(), bgr) .. inject_fade(apply_border_style(body, outline_bgr, text_bgr)))
 
     elseif data.effect == "typewriter" then
         -- Gõ chữ dần từng ký tự rồi giữ nguyên một lúc, có con trỏ nhấp nháy, sau đó lặp lại.
         local t = mp.get_time()
-        local text = display_text():gsub("\n", " ")
+        local text = display_text()   -- giữ xuống dòng của bố cục nhiều dòng
         local chars = utf8_chars(text)
         local total = math.max(1, #chars)
         local reveal_dur = total / (data.speed * 1.8) + 0.15
@@ -976,7 +1088,7 @@ function draw_marquee_impl()
         for i = 1, visible do table.insert(shown, chars[i]) end
         local cursor = ""
         if phase < reveal_dur and math.floor(t * 4) % 2 == 0 then cursor = "|" end
-        local safe = table.concat(shown):gsub("\\", "\\\\"):gsub("{", "｛"):gsub("}", "｝"):gsub(" ", "\\h")
+        local safe = table.concat(shown):gsub("\\", "\\\\"):gsub("{", "｛"):gsub("}", "｝"):gsub(" ", "\\h"):gsub("\n", "\\N")
         ass:pos(base_x, base_y)
         ass:append(string.format("{\\an%d%s}", an, scale_tag()) .. apply_border_style(data.ass:match("^{[^}]-}"), outline_bgr, text_bgr) .. safe .. cursor)
 
