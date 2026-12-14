@@ -390,7 +390,7 @@ def default_title_rows(cfg):
     pct = safe_int(cfg.get("title_size_pct", 45), 45, lo=20, hi=100)
     tcol = str(cfg.get("title_color", "#ffffff"))
     ncol = str(cfg.get("color", "#00ffff"))
-    base = {"font": "", "sx": 100, "sy": 100, "ox": 0, "oy": 0, "effect": ""}
+    base = {"font": "", "sx": 100, "sy": 100, "ox": 0, "oy": 0, "effect": "", "border": ""}
     return [dict(base, size=max(10, round(size * pct / 100)), color=tcol if HEX_COLOR_RE.match(tcol) else "#ffffff"),
             dict(base, size=size, color=ncol if HEX_COLOR_RE.match(ncol) else "#00ffff")]
 
@@ -407,6 +407,7 @@ def sanitize_title_rows(raw, cfg):
         d = defs[i]
         color = str(item.get("color", d["color"]))
         eff = str(item.get("effect", ""))
+        bd = str(item.get("border", ""))
         out.append({"font": clean_font_name(item.get("font", d["font"])),
                     "size": safe_int(item.get("size", d["size"]), d["size"], lo=10, hi=300),
                     "color": color if HEX_COLOR_RE.match(color) else d["color"],
@@ -414,7 +415,8 @@ def sanitize_title_rows(raw, cfg):
                     "sy": safe_int(item.get("sy", 100), 100, lo=WEDDING_SCALE_MIN, hi=WEDDING_SCALE_MAX),
                     "ox": safe_int(item.get("ox", 0), 0, lo=-WEDDING_OFFSET_X, hi=WEDDING_OFFSET_X),
                     "oy": safe_int(item.get("oy", 0), 0, lo=-WEDDING_OFFSET_Y, hi=WEDDING_OFFSET_Y),
-                    "effect": eff if eff in TEXT_EFFECTS else ""})
+                    "effect": eff if eff in TEXT_EFFECTS else "",
+                    "border": bd if bd in BORDER_STYLES else ""})
     return out
 
 def compose_text_lines(cfg):
@@ -495,13 +497,14 @@ def compose_text_fields(cfg):
         for k, (t, fs, col, fn, join, lsx, lsy, ox, oy) in enumerate(lines):
             rc = rows_cfg[k if has_title else 1]
             f = fn or font
-            head = build_ass_string(f, col if HEX_COLOR_RE.match(str(col)) else color, fs, border, "", bsize, bcolor, lsp)
+            rb = rc["border"] or border  # kiểu viền riêng của hàng, "" = theo kiểu viền chung
+            head = build_ass_string(f, col if HEX_COLOR_RE.match(str(col)) else color, fs, rb, "", bsize, bcolor, lsp)
             head = head[:head.index("}") + 1]
             scaled = lsx != 100 or lsy != 100
             ls = f"{{\\lsx{lsx}\\lsy{lsy}}}" if scaled else ""
             tl = dict({"t": t, "fs": fs, "c": hex_to_ass_color(col, color), "fn": f}, **({"sx": lsx, "sy": lsy} if scaled else {}))
             rows.append({"ass": head + ls + ass_escape(t) + "{\\r}", "text_lines": [tl], "display_text": t,
-                         "fs": fs, "sy": lsy, "ox": ox, "oy": oy, "effect": rc["effect"], "color": col, "font": f})
+                         "fs": fs, "sy": lsy, "ox": ox, "oy": oy, "effect": rc["effect"], "border": rb, "color": col, "font": f})
         cfg["rows"] = rows
     else:
         cfg.pop("rows", None)
@@ -1630,6 +1633,12 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         wdRender(l);
     }
     const TN_EFFECTS = ___TN_EFFECTS___;
+    const TN_BORDERS = ___TN_BORDERS___;
+    function tnBdOptions(sel) {
+        let h = '<option value="">Theo kiểu viền chung</option>';
+        TN_BORDERS.forEach(e => { h += '<option value="' + e[0] + '"' + (e[0] === sel ? ' selected' : '') + '>' + e[1] + '</option>'; });
+        return h;
+    }
     function tnEffOptions(sel) {
         let h = '<option value="">Theo hiệu ứng chung</option>';
         TN_EFFECTS.forEach(e => { h += '<option value="' + e[0] + '"' + (e[0] === sel ? ' selected' : '') + '>' + e[1] + '</option>'; });
@@ -1649,6 +1658,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 + '<input type="number" class="wd-s" min="10" max="300"><button type="button" onclick="tnStep(this,5)">+</button></div>'
                 + '<input type="color" class="wd-c" title="Màu hàng"></div>'
                 + '<div class="tn-eff"><span>Hiệu ứng hàng ' + (i + 1) + '</span><select class="tn-e">' + tnEffOptions(r.effect || '') + '</select></div>'
+                + '<div class="tn-eff"><span>Kiểu viền hàng ' + (i + 1) + '</span><select class="tn-b">' + tnBdOptions(r.border || '') + '</select></div>'
                 + '<div class="wd-sc"><div><span>Ngang %</span><div class="stepper"><button type="button" onclick="wdScale(this,-5)">−</button>'
                 + '<input type="number" class="wd-sx" min="___WD_SMIN___" max="___WD_SMAX___"><button type="button" onclick="wdScale(this,5)">+</button></div></div>'
                 + '<div><span>Dọc %</span><div class="stepper"><button type="button" onclick="wdScale(this,-5)">−</button>'
@@ -1675,7 +1685,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 color: b.querySelector('.wd-c').value,
                 sx: wdClamp(b.querySelector('.wd-sx').value), sy: wdClamp(b.querySelector('.wd-sy').value),
                 ox: wdOff(b.querySelector('.wd-ox').value, ___WD_OX___), oy: wdOff(b.querySelector('.wd-oy').value, ___WD_OY___),
-                effect: b.querySelector('.tn-e').value});
+                effect: b.querySelector('.tn-e').value, border: b.querySelector('.tn-b').value});
         }
         return out;
     }
@@ -2017,12 +2027,12 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                     </div>
                     <div class="rc-step">
                         <button onclick="rcSend('text_ef-')">◀</button>
-                        <div><small>HIỆU ỨNG</small><b id="rc_ef">—</b></div>
+                        <div id="rc_ef_box" onclick="rcSend('text_ef_tgt')"><small id="rc_ef_cap">HIỆU ỨNG</small><b id="rc_ef">—</b></div>
                         <button onclick="rcSend('text_ef+')">▶</button>
                     </div>
                     <div class="rc-step">
                         <button onclick="rcSend('text_bd-')">◀</button>
-                        <div><small>KIỂU VIỀN</small><b id="rc_bd">—</b></div>
+                        <div id="rc_bd_box" onclick="rcSend('text_bd_tgt')"><small id="rc_bd_cap">KIỂU VIỀN</small><b id="rc_bd">—</b></div>
                         <button onclick="rcSend('text_bd+')">▶</button>
                     </div>
                     <div class="rc-step">
@@ -2106,7 +2116,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                             <p class="hint tn-note">Chữ lấy từ ô Nội dung, hoặc tên đang chọn nếu bật Danh sách tên (TIẾP / LÙI trên màn cảm ứng, hoặc Tự chuyển tên).</p>
                             <div id="tn_r1"></div>
                         </div>
-                        <p class="hint">Mỗi hàng chọn phông, cỡ (px), màu, hiệu ứng riêng. Ngang % / Dọc % co giãn khi màn LED sai tỉ lệ (100 = chuẩn). Dời ngang / dọc (px) xê dịch riêng hàng đó. Hiệu ứng "Theo hiệu ứng chung" lấy theo phần Hiệu ứng. Viền, khoảng cách chữ và vị trí chung vẫn theo phần Kiểu chữ.</p>
+                        <p class="hint">Mỗi hàng chọn phông, cỡ (px), màu, hiệu ứng và kiểu viền riêng. Ngang % / Dọc % co giãn khi màn LED sai tỉ lệ (100 = chuẩn). Dời ngang / dọc (px) xê dịch riêng hàng đó. "Theo … chung" lấy theo phần Hiệu ứng / Kiểu chữ. Trên màn cảm ứng chạm ô HIỆU ỨNG hoặc KIỂU VIỀN để chọn chỉnh Chung, Hàng 1, Hàng 2. Cỡ viền, khoảng cách chữ và vị trí chung vẫn theo phần Kiểu chữ.</p>
                         <textarea id="title_rows" style="display:none">___VAL_TITLE_ROWS___</textarea>
                     </div>
                     <div id="wedding_box" class="sub" style="display:___WEDDING_BOX_DISPLAY___;">
@@ -2665,8 +2675,11 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         rcEl('rc_n_auto').className = (hasList && t.list_auto) ? 'on' : '';
         rcEl('rc_n_cap').textContent = hasList ? ('TÊN ' + (t.list_index + 1) + '/' + t.list.length) : 'DANH SÁCH TÊN';
         rcEl('rc_n_name').textContent = hasList ? t.list[t.list_index] : 'Đang tắt (bật ở tab Chữ VJ)';
-        rcEl('rc_ef').textContent = t.effect_name;
-        rcEl('rc_bd').textContent = t.border_name || '—';
+        rcEl('rc_ef').textContent = t.ef_value || t.effect_name;
+        rcEl('rc_ef_cap').textContent = (t.ef_cap || 'HIỆU ỨNG') + (t.two_rows ? ' ⇄' : '');
+        rcEl('rc_bd_cap').textContent = (t.bd_cap || 'KIỂU VIỀN') + (t.two_rows ? ' ⇄' : '');
+        ['rc_ef_box', 'rc_bd_box'].forEach(id => rcEl(id).style.cursor = t.two_rows ? 'pointer' : 'default');
+        rcEl('rc_bd').textContent = t.bd_value || t.border_name || '—';
         rcEl('rc_bs').textContent = t.border_size || '—';
         rcEl('rc_sp').textContent = (t.letter_spacing === undefined) ? '—' : (t.letter_spacing + ' px');
 
@@ -2802,6 +2815,7 @@ class WebHandler(BaseHTTPRequestHandler):
             sanitize_wedding_lines(config.get('wedding_lines')), ensure_ascii=False)))
         html = html.replace("___VAL_TITLE_TEXT___", html_escape(config.get('title_text', '')))
         html = html.replace("___VAL_TITLE_ROWS___", html_escape(json.dumps(sanitize_title_rows(config.get('title_rows'), config), ensure_ascii=False)))
+        html = html.replace("___TN_BORDERS___", json.dumps([[b, BORDER_NAMES.get(b, b)] for b in BORDER_STYLES], ensure_ascii=False))
         html = html.replace("___TN_EFFECTS___", json.dumps([[e, TEXT_EFFECT_NAMES.get(e, e)] for e in TEXT_EFFECTS], ensure_ascii=False))
         _la = config.get('list_auto') == 'on'
         html = html.replace("___LIST_AUTO_ON___", "selected" if _la else "").replace("___LIST_AUTO_OFF___", "" if _la else "selected")
@@ -3541,7 +3555,7 @@ REMOTE_STATE_BOX = [{"ready": False}]
 REMOTE_COMMANDS = {"category", "prev", "next", "pause", "stop", "play", "seek", "loop", "scale", "mode",
                    "volume", "usb", "text_onoff", "text_mode", "text_in", "text_out", "text_prev",
                    "text_next", "text_ef-", "text_ef+", "text_bd-", "text_bd+", "text_bs-", "text_bs+",
-                   "text_sp-", "text_sp+", "text_auto"}
+                   "text_sp-", "text_sp+", "text_auto", "text_ef_tgt", "text_bd_tgt"}
 
 def start_web_server():
     # Nhiều luồng: trang điều khiển hỏi trạng thái mỗi giây vẫn chạy khi đang tải video lên.
@@ -3933,6 +3947,14 @@ class HMIApp:
         self.list_items = parse_text_list(cfg.get("text_list", ""))
         self.list_index = safe_int(cfg.get("list_index", 0), 0, lo=0, hi=max(0, len(self.list_items) - 1))
         self.list_auto = cfg.get("list_auto") == "on"
+        # Bố cục Tiêu đề + tên: ô HIỆU ỨNG chạm vào để chọn chỉnh hiệu ứng Chung / Hàng 1 / Hàng 2
+        self.text_layout = cfg.get("layout") if cfg.get("layout") in ("title_name", "wedding") else "single"
+        rows = sanitize_title_rows(cfg.get("title_rows"), cfg)
+        self.row_effects = [r["effect"] for r in rows]
+        self.row_borders = [r["border"] for r in rows]
+        two = self.text_layout == "title_name"
+        self.ef_target = getattr(self, "ef_target", 0) if two else 0
+        self.bd_target = getattr(self, "bd_target", 0) if two else 0
         self.list_auto_sec = snap_auto_sec(cfg.get("list_auto_sec", 5))
 
     def write_text_fields(self, updates, recompose=False):
@@ -3974,9 +3996,12 @@ class HMIApp:
         ef_box = tk.Frame(r4, bg=HMI_PANEL, width=1)  # rộng cố định theo chỗ trống: tên dài không xô nút
         ef_box.pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
         ef_box.pack_propagate(False)
-        tk.Label(ef_box, text="HIỆU ỨNG", font=(HMI_FONT, 7, "bold"), bg=HMI_PANEL, fg=HMI_MUTED).pack(pady=(3, 0))
+        lbl_ef_cap = tk.Label(ef_box, text="HIỆU ỨNG", font=(HMI_FONT, 7, "bold"), bg=HMI_PANEL, fg=HMI_MUTED)
+        lbl_ef_cap.pack(pady=(3, 0))
         lbl_ef = tk.Label(ef_box, font=(HMI_FONT, 10, "bold"), bg=HMI_PANEL, fg="#fcd34d")
         lbl_ef.pack()
+        for w in (ef_box, lbl_ef_cap, lbl_ef):  # chạm vào ô: chọn chỉnh Chung / Hàng 1 / Hàng 2
+            w.bind("<ButtonRelease-1>", lambda _e: act("ef_tgt"))
         self._btn(r4, "▶", HMI_CARD, lambda: act("ef+"), size=13, width=2).pack(side=tk.LEFT, fill=tk.Y, padx=2)
         self._btn(r4, "−", HMI_CARD, lambda: act("sp-"), size=15, width=2).pack(side=tk.LEFT, fill=tk.Y, padx=(8, 2))
         sp_box = tk.Frame(r4, bg=HMI_PANEL, width=92)
@@ -3993,9 +4018,12 @@ class HMIApp:
         bd_box = tk.Frame(r5, bg=HMI_PANEL, width=1)  # rộng cố định theo chỗ trống: tên dài không xô nút
         bd_box.pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
         bd_box.pack_propagate(False)
-        tk.Label(bd_box, text="KIỂU VIỀN", font=(HMI_FONT, 7, "bold"), bg=HMI_PANEL, fg=HMI_MUTED).pack(pady=(3, 0))
+        lbl_bd_cap = tk.Label(bd_box, text="KIỂU VIỀN", font=(HMI_FONT, 7, "bold"), bg=HMI_PANEL, fg=HMI_MUTED)
+        lbl_bd_cap.pack(pady=(3, 0))
         lbl_bd = tk.Label(bd_box, font=(HMI_FONT, 10, "bold"), bg=HMI_PANEL, fg="#a5f3fc")
         lbl_bd.pack()
+        for w in (bd_box, lbl_bd_cap, lbl_bd):  # chạm vào ô: chọn chỉnh Chung / Hàng 1 / Hàng 2
+            w.bind("<ButtonRelease-1>", lambda _e: act("bd_tgt"))
         self._btn(r5, "▶", HMI_CARD, lambda: act("bd+"), size=13, width=2).pack(side=tk.LEFT, fill=tk.Y, padx=2)
         self._btn(r5, "−", HMI_CARD, lambda: act("bs-"), size=15, width=2).pack(side=tk.LEFT, fill=tk.Y, padx=(8, 2))
         bs_box = tk.Frame(r5, bg=HMI_PANEL, width=92)
@@ -4034,8 +4062,13 @@ class HMIApp:
             self._set_btn(b_auto, text=("AUTO\n1 phút" if self.list_auto_sec >= 60 else f"AUTO\n{self.list_auto_sec}s") if auto_on else "AUTO\nTẮT",
                           bg=HMI_GREEN if auto_on else (HMI_CARD if lst == tk.NORMAL else HMI_PANEL),
                           fg="white" if auto_on else HMI_MUTED)
-            for lbl, txt in ((lbl_ef, TEXT_EFFECT_NAMES.get(self.text_effect, self.text_effect)),
-                             (lbl_bd, BORDER_NAMES.get(self.text_border, self.text_border))):
+            vals = {}
+            for kind, box, cap_lbl in (("ef", ef_box, lbl_ef_cap), ("bd", bd_box, lbl_bd_cap)):
+                cap, val, tgt = self.row_style_view(kind)
+                for w in (box, cap_lbl, lbl_ef if kind == "ef" else lbl_bd): w.config(bg=HMI_PANEL if tgt == 0 else "#1e3a5f")
+                cap_lbl.config(text=cap, fg="#a5f3fc" if tgt else HMI_MUTED)
+                vals[kind] = val
+            for lbl, txt in ((lbl_ef, vals["ef"]), (lbl_bd, vals["bd"])):
                 lbl.config(text=txt, font=(HMI_FONT, 10 if len(txt) <= 11 else 8, "bold"))  # tên dài thu chữ
             lbl_bs.config(text=self.border_size_label())
             lbl_sp.config(text=f"{self.text_letter_spacing} px")
@@ -4080,6 +4113,14 @@ class HMIApp:
                 self.list_auto_sec = next(x for x in LIST_AUTO_STEPS if x > self.list_auto_sec)
             self._la_t = time.monotonic()  # đổi mốc thì tên đang hiện đếm lại từ đầu
             self.write_text_fields({"list_auto": "on" if self.list_auto else "off", "list_auto_sec": self.list_auto_sec})
+        elif what in ("ef_tgt", "bd_tgt"):
+            # chạm ô HIỆU ỨNG / KIỂU VIỀN: chọn chỉnh Chung → Hàng 1 → Hàng 2 (bố cục Tiêu đề + tên)
+            attr = "ef_target" if what == "ef_tgt" else "bd_target"
+            setattr(self, attr, (getattr(self, attr) + 1) % 3 if self.text_layout == "title_name" else 0)
+        elif what in ("ef-", "ef+") and self.ef_target in (1, 2) and self.text_layout == "title_name":
+            self.cycle_row_style("effect", ("",) + TEXT_EFFECTS, self.ef_target, 1 if what == "ef+" else -1)
+        elif what in ("bd-", "bd+") and self.bd_target in (1, 2) and self.text_layout == "title_name":
+            self.cycle_row_style("border", ("",) + BORDER_STYLES, self.bd_target, 1 if what == "bd+" else -1)
         elif what in ("ef-", "ef+"):
             i = TEXT_EFFECTS.index(self.text_effect) if self.text_effect in TEXT_EFFECTS else 0
             self.text_effect = TEXT_EFFECTS[(i + (1 if what == "ef+" else -1)) % len(TEXT_EFFECTS)]
@@ -4095,6 +4136,30 @@ class HMIApp:
             self.text_letter_spacing = clamp(self.text_letter_spacing + (2 if what == "sp+" else -2),
                                              LETTER_SPACING_MIN, LETTER_SPACING_MAX)
             self.save_border_later()
+
+    def cycle_row_style(self, key, opts, target, delta):
+        """Đổi hiệu ứng / kiểu viền riêng của 1 hàng (Tiêu đề + tên); "" = theo kiểu chung."""
+        cfg = load_config()
+        rows = sanitize_title_rows(cfg.get("title_rows"), cfg)
+        r = rows[target - 1]
+        i = opts.index(r[key]) if r[key] in opts else 0
+        r[key] = opts[(i + delta) % len(opts)]
+        self.row_effects = [x["effect"] for x in rows]
+        self.row_borders = [x["border"] for x in rows]
+        self.write_text_fields({"title_rows": rows}, recompose=True)
+
+    def row_style_view(self, kind):
+        """(chữ tiêu đề ô, giá trị hiện, đang chỉnh hàng mấy) cho ô HIỆU ỨNG / KIỂU VIỀN."""
+        two = self.text_layout == "title_name"
+        if kind == "ef":
+            cap, tgt, rowv, names, cur = "HIỆU ỨNG", self.ef_target, self.row_effects, TEXT_EFFECT_NAMES, self.text_effect
+        else:
+            cap, tgt, rowv, names, cur = "KIỂU VIỀN", self.bd_target, self.row_borders, BORDER_NAMES, self.text_border
+        tgt = tgt if two else 0
+        if tgt:
+            v = rowv[tgt - 1] if len(rowv) >= tgt else ""
+            return f"{cap} · HÀNG {tgt}", (names.get(v, v) if v else "THEO CHUNG"), tgt
+        return (f"{cap} · CHUNG" if two else cap), names.get(cur, cur), 0
 
     def border_size_label(self):
         return "THEO KIỂU" if self.text_border_size < 0 else f"{self.text_border_size} px"
@@ -4529,6 +4594,9 @@ class HMIApp:
                 "list_enabled": self.list_enabled, "list": self.list_items[:MAX_LIST_ITEMS],
                 "list_index": self.list_index,
                 "list_auto": self.list_auto, "list_auto_sec": self.list_auto_sec,
+                "two_rows": self.text_layout == "title_name",
+                "ef_cap": self.row_style_view("ef")[0], "ef_value": self.row_style_view("ef")[1],
+                "bd_cap": self.row_style_view("bd")[0], "bd_value": self.row_style_view("bd")[1],
             },
         }
 

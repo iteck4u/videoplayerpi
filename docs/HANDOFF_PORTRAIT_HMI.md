@@ -89,7 +89,9 @@ khoảng 1/3 giữa là hình -> LED không full. PIP bị y hệt (khung bị b
   trồi lên 0,6 s) / RA (mờ 0,4 s). Lúc đứng yên không vẽ lại.
 - **Tiêu đề + tên (2 hàng chỉnh riêng)** (`layout: title_name`, `title_text`, `title_rows`): hàng 1 là
   tiêu đề, hàng 2 là tên (ô Nội dung hoặc tên đang chọn trong danh sách). Mỗi hàng trong `title_rows`
-  có `font`, `size`, `color`, `sx`/`sy` (%), `ox`/`oy` (px) và `effect` ("" = theo hiệu ứng chung).
+  có `font`, `size`, `color`, `sx`/`sy` (%), `ox`/`oy` (px), `effect` và `border` ("" = theo kiểu chung).
+  HMI: chạm ô HIỆU ỨNG / KIỂU VIỀN đổi Chung → Hàng 1 → Hàng 2 (lệnh `text_ef_tgt` / `text_bd_tgt`), ◀ ▶ đổi
+  của hàng đang chọn, có cả THEO CHUNG.
   Python dựng `rows` (mỗi hàng 1 chuỗi ass riêng); marquee.lua `draw_rows` vẽ từng hàng bằng
   `render_effect` với hiệu ứng và bộ đếm thời gian riêng, xếp 2 hàng quanh điểm neo theo vị trí chung.
   `sub_text`, `title_size_pct`, `title_color` cũ không còn trên web, chỉ dùng làm mặc định khi chưa có
@@ -216,7 +218,7 @@ khoảng 1/3 giữa là hình -> LED không full. PIP bị y hệt (khung bị b
 16. Khoảng cách chữ − + (HMI, web) và 4 kiểu typo mới; với `word_pop` / `grow_up` xem CPU khi tên dài
 17. Lượn sóng: chữ phải xếp giống hệt chữ tĩnh (thử cả bố cục tiêu đề + tên); xem `mpv --version` (cần 0.33 trở lên để đo chữ thật)
 18. Phông cưới: chọn bố cục, đổi phông/cỡ/màu từng dòng, thêm/xoá/đổi chỗ dòng, Lưu; xem LED với Đứng yên, Lượn sóng, Từng từ bật. Phông phải có trên Pi (danh sách phông của web), không có thì libass tự thay phông khác; thử tick "Cùng hàng với dòng trên" và nút "Xoá chữ, giữ kiểu"; chỉnh Ngang % / Dọc % một dòng (chỉ dòng đó co giãn) và Dời ngang / dọc một hàng (cả nhóm cùng hàng đi theo), xem với Đứng yên, Lượn sóng, Chạy đuổi, Mờ dần VÀO/RA, Cầu vồng
-19. Tiêu đề + tên: chỉnh 2 hàng (phông, cỡ, màu, Ngang/Dọc %, Dời, hiệu ứng riêng mỗi hàng), Lưu; xem LED hàng 1 Thở sáng + hàng 2 Lượn sóng; bật danh sách tên + Tự chuyển tên 5 giây (bấm AUTO nhiều lần xem đổi mốc), xem tên đổi và vòng lại; bấm RA thì dừng đếm; nút AUTO trên màn cảm ứng và trên web điều khiển; xem CPU khi cả 2 hàng là hiệu ứng nặng
+19. Tiêu đề + tên: chỉnh 2 hàng (phông, cỡ, màu, Ngang/Dọc %, Dời, hiệu ứng riêng mỗi hàng), Lưu; xem LED hàng 1 Thở sáng + hàng 2 Lượn sóng; bật danh sách tên + Tự chuyển tên 5 giây (bấm AUTO nhiều lần xem đổi mốc), xem tên đổi và vòng lại; bấm RA thì dừng đếm; nút AUTO trên màn cảm ứng và trên web điều khiển; chạm ô HIỆU ỨNG / KIỂU VIỀN trên màn cảm ứng chọn Hàng 1, Hàng 2 rồi ◀ ▶; xem CPU khi cả 2 hàng là hiệu ứng nặng
     video 1080p; glitch và quét sáng là 2 cái tốn nhất.
 
 ## 4. Chưa xác minh

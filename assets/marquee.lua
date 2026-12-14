@@ -1352,7 +1352,8 @@ local function draw_rows(an, base_x, base_y, box_x1, box_y1, box_x2, box_y2, vis
         wave_cache_key, wave_cache = st.wck, st.wc
         data = setmetatable({ ass = r.ass, text_lines = r.text_lines, display_text = r.display_text,
             text_raw = r.display_text, effect = row_effect(r, base), color = r.color or base.color,
-            size = r.fs, font = r.font or base.font, pos_v = "middle", rows = false }, { __index = base })
+            size = r.fs, font = r.font or base.font, pos_v = "middle", rows = false,
+            border = (type(r.border) == "string" and r.border ~= "") and r.border or base.border }, { __index = base })
         local a = assdraw.ass_new()
         a:new_event()
         local ok, err = pcall(render_effect, a, row_an, base_x + (tonumber(r.ox) or 0),
