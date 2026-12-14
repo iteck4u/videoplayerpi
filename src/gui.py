@@ -374,7 +374,16 @@ def sanitize_wedding_lines(raw):
 # và hiệu ứng ("" = theo hiệu ứng chung ở phần Kiểu chữ). Hàng 1 là tiêu đề (ô Tiêu đề), hàng 2 là
 # tên (ô Nội dung hoặc tên đang chọn trong danh sách).
 TITLE_ROW_COUNT = 2
-LIST_AUTO_MIN, LIST_AUTO_MAX = 2, 600
+LIST_AUTO_STEPS = (5, 8, 10, 15, 20, 30, 45, 60)  # các mốc giây của Tự chuyển tên (nút AUTO bấm vòng qua)
+LIST_AUTO_MIN, LIST_AUTO_MAX = LIST_AUTO_STEPS[0], LIST_AUTO_STEPS[-1]
+
+def snap_auto_sec(v):
+    """Số giây Tự chuyển tên, làm tròn về mốc gần nhất (5 giây .. 1 phút)."""
+    n = safe_int(v, LIST_AUTO_MIN, lo=LIST_AUTO_MIN, hi=LIST_AUTO_MAX)
+    return min(LIST_AUTO_STEPS, key=lambda x: abs(x - n))
+
+def auto_sec_label(sec):
+    return "1 phút" if sec >= 60 else f"{sec} giây"
 
 def default_title_rows(cfg):
     size = safe_int(cfg.get("size", 80), 80, lo=10, hi=300)
@@ -766,7 +775,7 @@ DEFAULT_TEXT_FIELDS = {
     "layout": "single", "title_text": "", "sub_text": "", "title_size_pct": 45, "title_color": "#ffffff",
     "wedding_lines": DEFAULT_WEDDING_LINES,
     "list_enabled": "off", "text_list": "", "list_index": 0,
-    "list_auto": "off", "list_auto_sec": 8,
+    "list_auto": "off", "list_auto_sec": 5,
 }
 
 def get_network_info():
@@ -1630,10 +1639,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         const el = btn.parentNode.querySelector('input');
         el.value = Math.max(10, Math.min(300, (parseInt(el.value, 10) || 80) + delta));
     }
-    function tnSec(delta) {
-        const el = document.getElementById('list_auto_sec');
-        el.value = Math.max(___LA_MIN___, Math.min(___LA_MAX___, (parseInt(el.value, 10) || 8) + delta));
-    }
     function tnRender(rows) {
         for (let i = 0; i < 2; i++) {
             const box = document.getElementById('tn_r' + i);
@@ -2121,10 +2126,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                         <div class="row">
                             <div><label>Tự chuyển tên</label>
                                 <select id="list_auto"><option value="off" ___LIST_AUTO_OFF___>Tắt — bấm TIẾP / LÙI</option><option value="on" ___LIST_AUTO_ON___>Bật — tự chuyển</option></select></div>
-                            <div><label>Mỗi tên hiện (giây)</label>
-                                <div class="stepper"><button type="button" onclick="tnSec(-1)">−</button><input type="number" id="list_auto_sec" min="___LA_MIN___" max="___LA_MAX___" value="___VAL_LIST_AUTO_SEC___"><button type="button" onclick="tnSec(1)">+</button></div></div>
+                            <div><label>Mỗi tên hiện</label>
+                                <select id="list_auto_sec">___LA_OPTIONS___</select></div>
                         </div>
-                        <p class="hint">Bật thì mỗi tên hiện đủ số giây rồi sang tên kế, hết danh sách quay lại tên đầu. Chữ đang RA hoặc đang tắt thì dừng đếm. Bấm TIẾP / LÙI vẫn được, đếm lại từ tên mới. Bật tắt nhanh bằng nút AUTO trên màn cảm ứng.</p>
+                        <p class="hint">Bật thì mỗi tên hiện đủ số giây rồi sang tên kế, hết danh sách quay lại tên đầu. Chữ đang RA hoặc đang tắt thì dừng đếm. Bấm TIẾP / LÙI vẫn được, đếm lại từ tên mới. Nút AUTO trên màn cảm ứng và trang Điều khiển: mỗi lần bấm chuyển mốc Tắt → 5 → 8 → 10 → 15 → 20 → 30 → 45 giây → 1 phút → Tắt.</p>
                     </div>
                 </div>
             </div>
@@ -2656,7 +2661,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         var hasList = t.list_enabled && t.list.length > 0;
         rcEl('rc_n_prev').disabled = !hasList; rcEl('rc_n_next').disabled = !hasList;
         rcEl('rc_n_auto').disabled = !hasList;
-        rcEl('rc_n_auto').textContent = (hasList && t.list_auto) ? ('● Tự chuyển tên: ' + t.list_auto_sec + ' giây') : '○ Tự chuyển tên: TẮT';
+        rcEl('rc_n_auto').textContent = (hasList && t.list_auto) ? ('● Tự chuyển tên: ' + (t.list_auto_sec >= 60 ? '1 phút' : t.list_auto_sec + ' giây') + ' (bấm đổi mốc)') : '○ Tự chuyển tên: TẮT';
         rcEl('rc_n_auto').className = (hasList && t.list_auto) ? 'on' : '';
         rcEl('rc_n_cap').textContent = hasList ? ('TÊN ' + (t.list_index + 1) + '/' + t.list.length) : 'DANH SÁCH TÊN';
         rcEl('rc_n_name').textContent = hasList ? t.list[t.list_index] : 'Đang tắt (bật ở tab Chữ VJ)';
@@ -2800,8 +2805,9 @@ class WebHandler(BaseHTTPRequestHandler):
         html = html.replace("___TN_EFFECTS___", json.dumps([[e, TEXT_EFFECT_NAMES.get(e, e)] for e in TEXT_EFFECTS], ensure_ascii=False))
         _la = config.get('list_auto') == 'on'
         html = html.replace("___LIST_AUTO_ON___", "selected" if _la else "").replace("___LIST_AUTO_OFF___", "" if _la else "selected")
-        html = html.replace("___LA_MIN___", str(LIST_AUTO_MIN)).replace("___LA_MAX___", str(LIST_AUTO_MAX))
-        html = html.replace("___VAL_LIST_AUTO_SEC___", str(safe_int(config.get('list_auto_sec', 8), 8, lo=LIST_AUTO_MIN, hi=LIST_AUTO_MAX)))
+        _las = snap_auto_sec(config.get('list_auto_sec', 5))
+        html = html.replace("___LA_OPTIONS___", "".join(
+            f'<option value="{x}"{" selected" if x == _las else ""}>{auto_sec_label(x)}</option>' for x in LIST_AUTO_STEPS))
         html = html.replace("___LIST_ON___", "selected" if config.get('list_enabled') == 'on' else "")
         html = html.replace("___LIST_OFF___", "" if config.get('list_enabled') == 'on' else "selected")
         html = html.replace("___LIST_BOX_DISPLAY___", "block" if config.get('list_enabled') == 'on' else "none")
@@ -3121,7 +3127,7 @@ class WebHandler(BaseHTTPRequestHandler):
             "title_text": parsed.get('title_text', [''])[0][:80],
             "title_rows": parsed['title_rows'][0][:8000] if 'title_rows' in parsed else None,
             "list_auto": None if 'list_auto' not in parsed else ("on" if parsed['list_auto'][0] == "on" else "off"),
-            "list_auto_sec": None if 'list_auto_sec' not in parsed else safe_int(parsed['list_auto_sec'][0], 8, lo=LIST_AUTO_MIN, hi=LIST_AUTO_MAX),
+            "list_auto_sec": None if 'list_auto_sec' not in parsed else snap_auto_sec(parsed['list_auto_sec'][0]),
             "list_enabled": "on" if parsed.get('list_enabled', ['off'])[0] == "on" else "off",
             "text_list": "\n".join(parse_text_list(parsed.get('text_list', [''])[0][:8000])),
         }
@@ -3145,7 +3151,7 @@ class WebHandler(BaseHTTPRequestHandler):
                                                  else old_cfg.get("title_rows"), data)
         if data["list_auto"] is None: data["list_auto"] = "on" if old_cfg.get("list_auto") == "on" else "off"
         if data["list_auto_sec"] is None:
-            data["list_auto_sec"] = safe_int(old_cfg.get("list_auto_sec", 8), 8, lo=LIST_AUTO_MIN, hi=LIST_AUTO_MAX)
+            data["list_auto_sec"] = snap_auto_sec(old_cfg.get("list_auto_sec", 5))
         n_items = len(parse_text_list(data["text_list"]))
         data["list_index"] = safe_int(old_cfg.get("list_index", 0), 0, lo=0, hi=max(0, n_items - 1))
         compose_text_fields(data)
@@ -3927,7 +3933,7 @@ class HMIApp:
         self.list_items = parse_text_list(cfg.get("text_list", ""))
         self.list_index = safe_int(cfg.get("list_index", 0), 0, lo=0, hi=max(0, len(self.list_items) - 1))
         self.list_auto = cfg.get("list_auto") == "on"
-        self.list_auto_sec = safe_int(cfg.get("list_auto_sec", 8), 8, lo=LIST_AUTO_MIN, hi=LIST_AUTO_MAX)
+        self.list_auto_sec = snap_auto_sec(cfg.get("list_auto_sec", 5))
 
     def write_text_fields(self, updates, recompose=False):
         try:
@@ -4025,7 +4031,7 @@ class HMIApp:
             b_next.config(state=lst, bg=HMI_BLUE if lst == tk.NORMAL else HMI_PANEL)
             b_auto.config(state=lst)
             auto_on = self.list_auto and lst == tk.NORMAL
-            self._set_btn(b_auto, text=f"AUTO\n{self.list_auto_sec}s" if auto_on else "AUTO\nTẮT",
+            self._set_btn(b_auto, text=("AUTO\n1 phút" if self.list_auto_sec >= 60 else f"AUTO\n{self.list_auto_sec}s") if auto_on else "AUTO\nTẮT",
                           bg=HMI_GREEN if auto_on else (HMI_CARD if lst == tk.NORMAL else HMI_PANEL),
                           fg="white" if auto_on else HMI_MUTED)
             for lbl, txt in ((lbl_ef, TEXT_EFFECT_NAMES.get(self.text_effect, self.text_effect)),
@@ -4065,9 +4071,15 @@ class HMIApp:
             self.list_index = (self.list_index + (1 if what == "next" else -1)) % n
             self.write_text_fields({"list_index": self.list_index}, recompose=True)
         elif what == "auto":
-            self.list_auto = not self.list_auto
-            self._la_t = time.monotonic()  # bật lên thì tên đang hiện vẫn đủ thời gian
-            self.write_text_fields({"list_auto": "on" if self.list_auto else "off"})
+            # Mỗi lần bấm sang mốc kế: Tắt → 5 → 8 → 10 → 15 → 20 → 30 → 45 giây → 1 phút → Tắt
+            if not self.list_auto:
+                self.list_auto, self.list_auto_sec = True, LIST_AUTO_STEPS[0]
+            elif self.list_auto_sec >= LIST_AUTO_STEPS[-1]:
+                self.list_auto = False
+            else:
+                self.list_auto_sec = next(x for x in LIST_AUTO_STEPS if x > self.list_auto_sec)
+            self._la_t = time.monotonic()  # đổi mốc thì tên đang hiện đếm lại từ đầu
+            self.write_text_fields({"list_auto": "on" if self.list_auto else "off", "list_auto_sec": self.list_auto_sec})
         elif what in ("ef-", "ef+"):
             i = TEXT_EFFECTS.index(self.text_effect) if self.text_effect in TEXT_EFFECTS else 0
             self.text_effect = TEXT_EFFECTS[(i + (1 if what == "ef+" else -1)) % len(TEXT_EFFECTS)]
@@ -4469,7 +4481,7 @@ class HMIApp:
             cfg = load_config()
             items = parse_text_list(cfg.get("text_list", ""))
             idx = safe_int(cfg.get("list_index", 0), 0, lo=0, hi=max(0, len(items) - 1))
-            sec = safe_int(cfg.get("list_auto_sec", 8), 8, lo=LIST_AUTO_MIN, hi=LIST_AUTO_MAX)
+            sec = snap_auto_sec(cfg.get("list_auto_sec", 5))
             on = (cfg.get("list_auto") == "on" and cfg.get("list_enabled") == "on" and len(items) > 1
                   and cfg.get("text_enabled") == "on" and cfg.get("layout") != "wedding"
                   and not (cfg.get("show_mode") == "manual" and cfg.get("text_live") == "out"))
