@@ -1304,6 +1304,166 @@ local function render_effect(ass, an, base_x, base_y, box_x1, box_y1, box_x2, bo
         ass:pos(base_x, base_y)
         ass:append(string.format("{\\an%d%s}", an, scale_tag()) .. line)
 
+    elseif data.effect == "beat_pulse" then
+        -- Đập theo nhịp: cứ mỗi nhịp chữ phình to đột ngột rồi xẹp dần (như loa đập bass), kèm một
+        -- lớp chớp trắng ngắn ngay lúc đập. Nhịp nhanh dần theo tốc độ (72..180 nhịp/phút).
+        local beat = 60 / (60 + data.speed * 12)
+        local ph = ((now - last_change_time) % beat) / beat
+        local k = math.exp(-ph * 7)
+        local s = math.floor((100 + 18 * k) / 2 + 0.5) * 2
+        local line = apply_border_style(data.ass, outline_bgr, text_bgr)
+        ass:pos(base_x, base_y)
+        ass:append(string.format("{\\an%d%s}", an, scale_tag(s, s)) .. inject_fade(line))
+        local fa = math.floor((1 - k) * 0xFF / 16 + 0.5) * 16
+        if fa < 0xF0 then
+            local fl = line:gsub("\\c&H%x%x%x%x%x%x&", "\\c&HFFFFFF&")
+            fl = fl:gsub("\\bord[%d%.]+", ""):gsub("\\shad[%d%.]+", ""):gsub("\\blur[%d%.]+", "")
+            ass:new_event()
+            ass:pos(base_x, base_y)
+            ass:append(string.format("{\\an%d%s\\bord0\\shad0\\alpha&H%02X&}", an, scale_tag(s, s),
+                mix_alpha(math.min(255, fa + 0x18), vis)) .. fl)
+        end
+
+    elseif data.effect == "rgb_split" then
+        -- Tách màu RGB: 2 bóng đỏ / xanh lơ lệch hai bên chữ, độ lệch trôi qua lại êm (khác Nhiễu
+        -- glitch chỉ giật chớp nhoáng). Chữ chính nằm trên cùng nên vẫn đọc rõ.
+        local line = apply_border_style(data.ass, outline_bgr, text_bgr)
+        local size = tonumber(data.size) or 80
+        local t = now - last_change_time
+        local w = 0.5 + 0.5 * math.sin(t * (0.8 + data.speed * 0.35))
+        local dx = math.floor(size * (0.025 + 0.05 * w) + 0.5)
+        local dy = math.floor(size * 0.02 * math.sin(t * (0.5 + data.speed * 0.2)) + 0.5)
+        local function tint(col)
+            local s = line:gsub("\\c&H%x%x%x%x%x%x&", "\\c" .. col)
+            s = s:gsub("\\3c&H%x%x%x%x%x%x&", "\\3c" .. col)
+            return s
+        end
+        local ca = mix_alpha(0x40, vis)
+        ass:pos(base_x - dx, base_y - dy)
+        ass:append(string.format("{\\an%d%s\\alpha&H%02X&}", an, scale_tag(), ca) .. tint("&H0000FF&"))
+        ass:new_event()
+        ass:pos(base_x + dx, base_y + dy)
+        ass:append(string.format("{\\an%d%s\\alpha&H%02X&}", an, scale_tag(), ca) .. tint("&HFFFF00&"))
+        ass:new_event()
+        ass:pos(base_x, base_y)
+        ass:append(string.format("{\\an%d%s}", an, scale_tag()) .. inject_fade(line))
+
+    elseif data.effect == "echo_trail" then
+        -- Vệt bóng: chữ đung đưa ngang, để lại 3 bóng mờ dần phía sau (kiểu motion trail VJ).
+        local line = apply_border_style(data.ass, outline_bgr, text_bgr)
+        local size = tonumber(data.size) or 80
+        local amp = math.min(size * 0.6, 90)
+        local w = 0.6 + data.speed * 0.25
+        local function xat(t)
+            return math.floor(math.sin((t - last_change_time) * w) * amp + 0.5)
+        end
+        local ga = { 0x98, 0xB8, 0xD8 }
+        for i = 3, 1, -1 do
+            if i < 3 then ass:new_event() end
+            ass:pos(base_x + xat(now - 0.08 * i), base_y)
+            ass:append(string.format("{\\an%d%s\\alpha&H%02X&}", an, scale_tag(), mix_alpha(ga[i], vis)) .. line)
+        end
+        ass:new_event()
+        ass:pos(base_x + xat(now), base_y)
+        ass:append(string.format("{\\an%d%s}", an, scale_tag()) .. inject_fade(line))
+
+    elseif data.effect == "color_wave" then
+        -- Sóng màu: dải màu cầu vồng chạy ngang qua từng chữ (mỗi chữ lệch màu với chữ bên cạnh).
+        -- Màu làm tròn 10 độ, đổi 15 lần/giây -> nhẹ.
+        local tq = math.floor(now * 15) / 15
+        local header = apply_border_style(data.ass:match("^{[^}]-}") or "{}", outline_bgr, nil)
+        local line = build_char_event(header, vis, function(k, ch)
+            local h = math.floor((k * 22 - tq * (40 + data.speed * 25)) / 10) * 10
+            return 0, ch, "\\c" .. hsv_to_ass_bgr(h % 360)
+        end)
+        ass:pos(base_x, base_y)
+        ass:append(string.format("{\\an%d%s}", an, scale_tag()) .. line)
+
+    elseif data.effect == "letter_drop" then
+        -- Rơi từng chữ: lần lượt từng chữ rơi từ trên xuống, nảy nhẹ khi chạm chỗ, rồi đứng yên.
+        local n = math.max(1, count_chars())
+        local per = math.max(0.03, 0.12 - data.speed * 0.009)
+        local fall = 0.5
+        local total = (n - 1) * per + fall
+        local ph = anim_phase(now, total, 2.6)
+        if ph >= total then
+            ass:pos(base_x, base_y)
+            ass:append(string.format("{\\an%d%s\\alpha&H%02X&}", an, scale_tag(), mix_alpha(0, vis))
+                .. apply_border_style(data.ass, outline_bgr, text_bgr))
+        else
+            local size = tonumber(data.size) or 80
+            local lay = wave_layout()
+            local header = apply_border_style(data.ass:match("^{[^}]-}") or "{}", outline_bgr, text_bgr)
+            local an_left = an - ((an - 1) % 3)
+            local col = (an - 1) % 3
+            local first = true
+            for _, c in ipairs(lay.chars) do
+                local p = (ph - (c.k - 1) * per) / fall
+                if p > 0 then
+                    p = math.min(1, p)
+                    local b  -- easeOutBounce
+                    if p < 1 / 2.75 then b = 7.5625 * p * p
+                    elseif p < 2 / 2.75 then local q = p - 1.5 / 2.75; b = 7.5625 * q * q + 0.75
+                    elseif p < 2.5 / 2.75 then local q = p - 2.25 / 2.75; b = 7.5625 * q * q + 0.9375
+                    else local q = p - 2.625 / 2.75; b = 7.5625 * q * q + 0.984375 end
+                    local dy = math.floor(-(1 - b) * size * 1.6 / 2 + 0.5) * 2
+                    local a = math.floor((1 - math.min(1, p * 3)) * 0xFF / 16 + 0.5) * 16
+                    if a > 0xFF then a = 0xFF end
+                    local lw = lay.widths[c.line]
+                    local x0 = base_x
+                    if col == 1 then x0 = base_x - lw / 2 elseif col == 2 then x0 = base_x - lw end
+                    local body = {}
+                    for li, ln in ipairs(lay.lines) do
+                        if li > 1 then body[#body + 1] = "\\N" end
+                        if li == c.line then
+                            body[#body + 1] = ln.segs[c.seg] .. c.ch
+                            for si, sh in ipairs(ln.segs) do
+                                if si ~= c.seg then body[#body + 1] = sh .. "\\h" end
+                            end
+                        else
+                            for _, sh in ipairs(ln.segs) do body[#body + 1] = sh .. "\\h" end
+                        end
+                    end
+                    local line = header .. table.concat(body)
+                    if text_bgr then line = line:gsub("\\c" .. hex_to_ass_bgr(data.color), "\\c" .. text_bgr) end
+                    if not first then ass:new_event() end
+                    first = false
+                    ass:pos(x0 + c.x, base_y + dy)
+                    ass:append(string.format("{\\an%d%s\\alpha&H%02X&}", an_left, scale_tag(), mix_alpha(a, vis)) .. line)
+                end
+            end
+        end
+
+    elseif data.effect == "blinds" then
+        -- Cửa chớp: chữ hiện ra qua 8 lá dọc mở lần lượt từ trái sang phải, giữ rồi lặp
+        -- (bấm VÀO/RA thì mở 1 lần lúc bấm VÀO).
+        local dur = math.max(0.4, 1.5 - data.speed * 0.1)
+        local ph = anim_phase(now, dur, 2.6)
+        local line = apply_border_style(data.ass, outline_bgr, text_bgr)
+        if ph >= dur then
+            ass:pos(base_x, base_y)
+            ass:append(string.format("{\\an%d%s}", an, scale_tag()) .. inject_fade(line))
+        else
+            local tx1, tx2 = text_span(base_x)
+            tx1, tx2 = tx1 - 30, tx2 + 30
+            local N = 8
+            local sw = (tx2 - tx1) / N
+            local first = true
+            for i = 0, N - 1 do
+                local p = (math.max(0, ph) / dur - i * 0.4 / (N - 1)) / 0.6
+                if p > 0 then
+                    p = math.min(1, p)
+                    local e = p * p * (3 - 2 * p)
+                    local x1 = tx1 + i * sw
+                    if not first then ass:new_event() end
+                    first = false
+                    ass:pos(base_x, base_y)
+                    ass:append(string.format("{\\an%d%s\\clip(%d,0,%d,%d)}", an, scale_tag(),
+                        math.floor(x1), math.ceil(x1 + sw * e), screen_h) .. line)
+                end
+            end
+        end
+
     else -- static
         ass:pos(base_x, base_y)
         ass:append(string.format("{\\an%d%s}", an, scale_tag()) .. inject_fade(apply_border_style(data.ass, outline_bgr, text_bgr)))
@@ -1312,9 +1472,11 @@ end
 
 local HEAVY_EFFECTS = { char_pop = true, zoom = true, bounce = true, shake = true, breathe = true,
     sweep = true, split_reveal = true, flip = true, glitch = true, tracking_in = true, stamp = true,
-    word_pop = true, grow_up = true }
+    word_pop = true, grow_up = true, beat_pulse = true, rgb_split = true, echo_trail = true,
+    color_wave = true, letter_drop = true, blinds = true }
 -- Hiệu ứng tự xử lý mờ VÀO/RA từng chữ (không chèn \alpha chung).
-local OWN_FADE = { chase = true, decode = true, char_pop = true, word_pop = true, grow_up = true }
+local OWN_FADE = { chase = true, decode = true, char_pop = true, word_pop = true, grow_up = true,
+    color_wave = true, letter_drop = true }
 
 local function row_effect(r, base)
     local e = r.effect
@@ -1442,9 +1604,7 @@ function draw_marquee_impl()
     end
 
     local eff = data.effect
-    if eff == "char_pop" or eff == "zoom" or eff == "bounce" or eff == "shake" or eff == "breathe"
-            or eff == "sweep" or eff == "split_reveal" or eff == "flip" or eff == "glitch"
-            or eff == "tracking_in" or eff == "stamp" or eff == "word_pop" or eff == "grow_up" then
+    if HEAVY_EFFECTS[eff] then
         if now - last_heavy_draw < 0.028 then return end  -- timer 16ms -> vẽ cách 1 nhịp ≈ 30/giây
         last_heavy_draw = now
     end
@@ -1459,8 +1619,7 @@ function draw_marquee_impl()
 
     if is_standby_background() then append_standby_footer(ass) end
     local out_text = ass.text
-    if vis < 1 and data.effect ~= "chase" and data.effect ~= "decode" and data.effect ~= "char_pop"
-            and data.effect ~= "word_pop" and data.effect ~= "grow_up" then
+    if vis < 1 and not OWN_FADE[data.effect] then
         local tag = string.format("{\\alpha&H%02X&}", mix_alpha(0, vis))
         out_text = out_text:gsub("({\\pos%([^)]*%)})", "%1" .. tag)
     end

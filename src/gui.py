@@ -292,7 +292,8 @@ def build_ass_string(font, color, size, border, text_raw, border_size=-1, border
 TEXT_EFFECTS = ("static", "scroll_left", "scroll_right", "char_pop", "blink", "zoom",
                 "bounce", "shake", "rainbow_cycle", "typewriter", "slide_in", "chase", "decode",
                 "breathe", "neon_flicker", "sweep", "split_reveal", "flip", "glitch",
-                "tracking_in", "stamp", "word_pop", "grow_up")
+                "tracking_in", "stamp", "word_pop", "grow_up",
+                "beat_pulse", "rgb_split", "letter_drop", "echo_trail", "color_wave", "blinds")
 TEXT_EFFECT_NAMES = {
     "static": "TĨNH", "scroll_left": "CUỘN TRÁI", "scroll_right": "CUỘN PHẢI", "char_pop": "LƯỢN SÓNG",
     "blink": "NHẤP NHÁY", "zoom": "PHÓNG TO NHỎ", "bounce": "NẢY BÓNG", "shake": "RUNG LẮC",
@@ -301,6 +302,8 @@ TEXT_EFFECT_NAMES = {
     "breathe": "THỞ SÁNG", "neon_flicker": "NEON CHẬP CHỜN", "sweep": "QUÉT SÁNG",
     "split_reveal": "MỞ TỪ GIỮA", "flip": "LẬT CHỮ", "glitch": "NHIỄU GLITCH",
     "tracking_in": "GIÃN CHỮ VÀO", "stamp": "ĐÓNG DẤU", "word_pop": "TỪNG TỪ BẬT", "grow_up": "CHỮ MỌC LÊN",
+    "beat_pulse": "ĐẬP THEO NHỊP", "rgb_split": "TÁCH MÀU RGB", "letter_drop": "RƠI TỪNG CHỮ",
+    "echo_trail": "VỆT BÓNG", "color_wave": "SÓNG MÀU", "blinds": "CỬA CHỚP",
 }
 MAX_LIST_ITEMS = 60
 
@@ -376,6 +379,59 @@ def sanitize_wedding_lines(raw):
 TITLE_ROW_COUNT = 2
 LIST_AUTO_STEPS = (5, 8, 10, 15, 20, 30, 45, 60)  # các mốc giây của Tự chuyển tên (nút AUTO bấm vòng qua)
 LIST_AUTO_MIN, LIST_AUTO_MAX = LIST_AUTO_STEPS[0], LIST_AUTO_STEPS[-1]
+
+# Màn khoá cảm ứng: để yên N giây thì hiện logo, bấm giữ logo vài giây mới mở (tránh chạm nhầm
+# lúc đang chạy show). 0 = không tự khoá (vẫn khoá tay được trong Cài đặt).
+HMI_LOCK_STEPS = (0, 15, 30, 60, 120, 300)
+HMI_LOCK_DEFAULT = 30
+HMI_UNLOCK_HOLD = 2.0
+LOGO_NAMES = ("logo.png", "logo.gif", "logo.jpg", "logo.jpeg")
+
+def snap_lock_sec(v):
+    n = safe_int(v, HMI_LOCK_DEFAULT)
+    return n if n in HMI_LOCK_STEPS else min(HMI_LOCK_STEPS, key=lambda x: abs(x - n))
+
+def lock_sec_label(n):
+    if not n: return "TẮT"
+    return f"{n // 60} PHÚT" if n >= 60 else f"{n} GIÂY"
+
+def find_logo_file():
+    """Logo màn khoá: file logo.png (hoặc .gif/.jpg) ở gốc USB, không có thì assets/logo.png."""
+    dirs = []
+    try:
+        usb = find_usb_path()
+        if usb: dirs.append(usb)
+    except Exception:
+        pass
+    dirs.append(os.path.join(BASE_DIR, "assets"))
+    for d in dirs:
+        try:
+            names = {n.lower(): n for n in os.listdir(d)}
+        except OSError:
+            continue
+        for want in LOGO_NAMES:
+            if want in names:
+                return os.path.join(d, names[want])
+    return None
+
+def load_logo_image(path, max_w, max_h):
+    """Ảnh logo vừa khung max_w x max_h. Có Pillow thì đọc mọi định dạng + thu nhỏ mịn; không có thì
+    tk tự đọc PNG/GIF và thu nhỏ theo bội số nguyên. Lỗi gì cũng trả None (màn khoá vẽ chữ thay)."""
+    if not path: return None
+    try:
+        from PIL import Image, ImageTk
+        im = Image.open(path)
+        im.thumbnail((max_w, max_h))
+        return ImageTk.PhotoImage(im.convert("RGBA"))
+    except Exception:
+        pass
+    if not path.lower().endswith((".png", ".gif")): return None
+    try:
+        img = tk.PhotoImage(file=path)
+        f = max(1, math.ceil(max(img.width() / max_w, img.height() / max_h)))
+        return img.subsample(f, f) if f > 1 else img
+    except Exception:
+        return None
 
 def snap_auto_sec(v):
     """Số giây Tự chuyển tên, làm tròn về mốc gần nhất (5 giây .. 1 phút)."""
@@ -2174,6 +2230,12 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                                 <option value="stamp" ___EFF_STAMP___>🔨 Đóng dấu (to đập xuống)</option>
                                 <option value="word_pop" ___EFF_WORDPOP___>💬 Từng từ bật ra</option>
                                 <option value="grow_up" ___EFF_GROW___>🌱 Chữ mọc lên từng chữ</option>
+                                <option value="beat_pulse" ___EFF_BEAT___>🥁 Đập theo nhịp</option>
+                                <option value="rgb_split" ___EFF_RGB___>🟥🟦 Tách màu RGB</option>
+                                <option value="letter_drop" ___EFF_DROP___>⬇️ Rơi từng chữ</option>
+                                <option value="echo_trail" ___EFF_ECHO___>👻 Vệt bóng</option>
+                                <option value="color_wave" ___EFF_CWAVE___>🌊 Sóng màu chạy qua chữ</option>
+                                <option value="blinds" ___EFF_BLINDS___>🪟 Cửa chớp</option>
                             </select>
                         </div>
                         <div><label>Tốc độ (1–10)</label><input type="number" id="global_speed" min="1" max="10" value="___VAL_SPEED___"></div>
@@ -2464,6 +2526,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                         <li><b>Phông cưới</b>: bố cục mới, mỗi dòng tự chọn phông, cỡ chữ và màu; xếp ngang cùng hàng; thêm, xoá, đổi chỗ dòng; mặc định để trống chữ; co ngang / dọc từng dòng (bù màn LED sai tỉ lệ) và dời vị trí từng hàng trên web.</li>
                         <li><b>Tiêu đề + tên</b>: còn 2 hàng, mỗi hàng chọn riêng phông, cỡ, màu, co giãn, vị trí và hiệu ứng; thêm <b>Tự chuyển tên</b> theo số giây (vòng lại tên đầu), nút AUTO trên màn cảm ứng và trang điều khiển.</li>
                         <li><b>4 kiểu chữ typo</b>: giãn chữ khép vào, đóng dấu, từng từ bật ra, chữ mọc lên.</li>
+                        <li><b>6 kiểu chữ VJ</b>: đập theo nhịp, tách màu RGB, rơi từng chữ, vệt bóng, sóng màu chạy qua chữ, cửa chớp (dùng được cho từng hàng Tiêu đề + tên).</li>
+                        <li><b>Màn khoá logo</b>: màn cảm ứng để yên 30 giây thì hiện logo, bấm giữ logo 2 giây để mở; Cài đặt có nút Khoá và chọn thời gian tự khoá (tắt, 15 giây đến 5 phút). Logo lấy từ file logo.png ở gốc USB.</li>
                         <li>Chế độ "Theo tỉ lệ màn LED": chỉnh tỉ lệ màn (vd 2×3, 3×2,5) trên web và màn cảm ứng, luôn phủ kín output 1920×1080; tự xoay video quay dọc bằng điện thoại.</li>
                         <li>Chữ VJ: chase sáng từng chữ, giải mã chữ, bấm VÀO/RA trên màn cảm ứng, bố cục tiêu đề + tên + dòng phụ, danh sách tên bấm TIẾP/LÙI.</li>
                         <li>Tự bù độ rộng chữ theo tỉ lệ màn LED; QR vào Wi-Fi và QR mở trang chỉnh trên màn cảm ứng.</li>
@@ -2796,7 +2860,9 @@ class WebHandler(BaseHTTPRequestHandler):
         for _key, _eff in (("BREATHE", "breathe"), ("NEON", "neon_flicker"), ("SWEEP", "sweep"),
                            ("SPLIT", "split_reveal"), ("FLIP", "flip"), ("GLITCH", "glitch"),
                            ("TRACK", "tracking_in"), ("STAMP", "stamp"), ("WORDPOP", "word_pop"),
-                           ("GROW", "grow_up")):
+                           ("GROW", "grow_up"), ("BEAT", "beat_pulse"), ("RGB", "rgb_split"),
+                           ("DROP", "letter_drop"), ("ECHO", "echo_trail"), ("CWAVE", "color_wave"),
+                           ("BLINDS", "blinds")):
             html = html.replace(f"___EFF_{_key}___", "selected" if config.get('effect') == _eff else "")
         html = html.replace("___VAL_CHASE_W___", str(safe_int(config.get('chase_width', 2), 2, lo=1, hi=8)))
         html = html.replace("___SHOW_ALWAYS___", "" if config.get('show_mode') == 'manual' else "selected")
@@ -3156,6 +3222,8 @@ class WebHandler(BaseHTTPRequestHandler):
             data["wedding_lines"] = sanitize_wedding_lines(old_cfg.get("wedding_lines"))
         if isinstance(old_cfg.get("touch_cal"), dict):
             data["touch_cal"] = old_cfg["touch_cal"]  # căn cảm ứng chỉ đặt từ màn cảm ứng
+        if "hmi_lock_sec" in old_cfg:
+            data["hmi_lock_sec"] = snap_lock_sec(old_cfg["hmi_lock_sec"])  # màn khoá chỉ đặt từ màn cảm ứng
         # Các ô cũ của bố cục Tiêu đề + tên (dòng phụ, % cỡ, màu) không còn trên form: giữ nguyên bản
         # đang lưu, chúng chỉ còn dùng làm mặc định cho 2 hàng khi chưa chỉnh lần nào.
         for k in ("sub_text", "title_size_pct", "title_color"):
@@ -3729,6 +3797,11 @@ class HMIApp:
         self.root.after(300, self.remote_pump)
         self._la_idx, self._la_t = -1, time.monotonic()
         self.root.after(1000, self.list_auto_loop)
+        self.lock_sec = snap_lock_sec(cfg.get("hmi_lock_sec", HMI_LOCK_DEFAULT))
+        self._last_touch = time.monotonic()
+        self._lock_win = None
+        self.root.bind_all("<ButtonPress>", self._touch_activity, add="+")
+        self.root.after(1000, self.lock_loop)
 
     # ------------------------------------------------------------------ dựng giao diện
     def _btn(self, parent, text, bg, command, fg=HMI_TEXT, size=11, **kw):
@@ -4821,6 +4894,104 @@ class HMIApp:
                         [("HUỶ", HMI_CARD, None),
                          (label, "#ca8a04" if action == "reboot" else "#b91c1c", lambda: os.system(action))])
 
+    # ------------------------------------------------------------------ màn khoá logo
+    def _touch_activity(self, event=None):
+        self._last_touch = time.monotonic()
+
+    def cycle_lock_sec(self):
+        i = HMI_LOCK_STEPS.index(self.lock_sec) if self.lock_sec in HMI_LOCK_STEPS else 0
+        self.lock_sec = HMI_LOCK_STEPS[(i + 1) % len(HMI_LOCK_STEPS)]
+        try:
+            save_config_fields({"hmi_lock_sec": self.lock_sec})
+        except Exception:
+            logging.exception("Loi luu thoi gian tu khoa")
+
+    def lock_loop(self):
+        try:
+            if (self.lock_sec and self._lock_win is None
+                    and time.monotonic() - self._last_touch >= self.lock_sec
+                    and self.root.grab_current() is None):  # đang mở Cài đặt / căn cảm ứng thì chưa khoá
+                self.lock_screen()
+        except Exception:
+            logging.exception("Loi tu khoa man hinh")
+        self.root.after(1000, self.lock_loop)
+
+    def lock_screen(self):
+        """Màn nghỉ: nền đen + logo giữa màn. Mọi chạm đều bị chặn, chỉ bấm giữ logo đủ 2 giây mới mở."""
+        if self._lock_win is not None: return
+        W, H = self.root.winfo_screenwidth() or 480, self.root.winfo_screenheight() or 320
+        W, H = min(W, 480), min(H, 320)
+        win = tk.Toplevel(self.root)
+        win.geometry(f"{W}x{H}+0+0")
+        win.configure(bg="black")
+        win.config(cursor="none")
+        win.transient(self.root)
+        try: win.grab_set()
+        except tk.TclError: pass
+        self._lock_win = win
+        cv = tk.Canvas(win, width=W, height=H, bg="black", highlightthickness=0)
+        cv.pack(fill=tk.BOTH, expand=True)
+        cx, cy = W // 2, H // 2 - 14
+        img = load_logo_image(find_logo_file(), int(W * 0.6), int(H * 0.55))
+        if img is not None:
+            win._logo = img  # giữ tham chiếu, không thì Tk xoá ảnh
+            cv.create_image(cx, cy, image=img)
+            hw, hh = img.width() / 2, img.height() / 2
+        else:
+            cv.create_oval(cx - 62, cy - 62, cx + 62, cy + 62, fill="#0ea5e9", outline="")
+            cv.create_text(cx, cy, text="HT", fill="white", font=(HMI_FONT, 40, "bold"))
+            hw = hh = 62
+        r = max(hw, hh) + 14
+        ring = cv.create_arc(cx - r, cy - r, cx + r, cy + r, start=90, extent=0, style=tk.ARC,
+                             outline=HMI_ACCENT, width=5, state=tk.HIDDEN)
+        hint = cv.create_text(cx, H - 22, text="🔒  Giữ logo 2 giây để mở khoá",
+                              fill="#3b4a66", font=(HMI_FONT, 10, "bold"))
+        st = {"t0": None, "job": None}
+
+        def on_logo(x, y):
+            return abs(x - cx) <= hw + 30 and abs(y - cy) <= hh + 30
+
+        def tick():
+            if st["t0"] is None: return
+            p = (time.monotonic() - st["t0"]) / HMI_UNLOCK_HOLD
+            if p >= 1:
+                self.unlock_screen()
+                return
+            cv.itemconfigure(ring, extent=-359.9 * p, state=tk.NORMAL)
+            st["job"] = win.after(40, tick)
+
+        def press(e):
+            if on_logo(e.x, e.y):
+                st["t0"] = time.monotonic()
+                cv.itemconfigure(hint, text="Giữ tiếp...", fill=HMI_ACCENT)
+                tick()
+            else:
+                cv.itemconfigure(hint, text="🔒  Giữ logo 2 giây để mở khoá", fill=HMI_MUTED)
+
+        def release(e):
+            st["t0"] = None
+            if st["job"]:
+                try: win.after_cancel(st["job"])
+                except tk.TclError: pass
+                st["job"] = None
+            try:
+                cv.itemconfigure(ring, extent=0, state=tk.HIDDEN)
+                cv.itemconfigure(hint, text="🔒  Giữ logo 2 giây để mở khoá", fill="#3b4a66")
+            except tk.TclError: pass
+
+        cv.bind("<ButtonPress-1>", press)
+        cv.bind("<ButtonRelease-1>", release)
+        win.lift()
+
+    def unlock_screen(self):
+        win, self._lock_win = self._lock_win, None
+        self._last_touch = time.monotonic()
+        if win is not None:
+            try: win.grab_release()
+            except tk.TclError: pass
+            try: win.destroy()
+            except tk.TclError: pass
+
     def open_settings(self):
         pop = self._popup()
         pop.title("Settings")
@@ -4871,8 +5042,16 @@ class HMIApp:
         self._btn(frame_sys, "▦ QR web", HMI_BLUE, lambda: open_after_close(self.show_qr_panel), size=10).pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
         self._btn(frame_sys, "✛ Căn cảm ứng", HMI_VIOLET, lambda: open_after_close(self.open_touch_calibration), size=10).pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
         frame_pwr = self._row(pop, 40, pady=3)
-        self._btn(frame_pwr, "↻ Khởi động lại", HMI_CARD, lambda: self.confirm_power(pop, "reboot"), fg="#fbbf24", size=10).pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
-        self._btn(frame_pwr, "⏻ Tắt máy", HMI_CARD, lambda: self.confirm_power(pop, "poweroff"), fg="#f87171", size=10).pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
+        self._btn(frame_pwr, "🔒 Khoá", HMI_CARD, lambda: open_after_close(self.lock_screen), fg=HMI_ACCENT, size=9).pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
+        lock_btn = self._btn(frame_pwr, "", HMI_CARD, None, size=9)
+        def paint_lock():
+            self._set_btn(lock_btn, text=f"Tự khoá: {lock_sec_label(self.lock_sec).lower()}",
+                          fg=HMI_TEXT if self.lock_sec else HMI_MUTED)
+        lock_btn.config(command=lambda: (self.cycle_lock_sec(), paint_lock()))
+        paint_lock()
+        lock_btn.pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
+        self._btn(frame_pwr, "↻ Khởi động", HMI_CARD, lambda: self.confirm_power(pop, "reboot"), fg="#fbbf24", size=9).pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
+        self._btn(frame_pwr, "⏻ Tắt máy", HMI_CARD, lambda: self.confirm_power(pop, "poweroff"), fg="#f87171", size=9).pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
         tk.Label(pop, text=f"HaiTuEvent.com  •  v{APP_VERSION}", font=(HMI_FONT, 8), bg=HMI_BG, fg=HMI_DIM).pack(side=tk.BOTTOM, pady=3)
         return pop
 

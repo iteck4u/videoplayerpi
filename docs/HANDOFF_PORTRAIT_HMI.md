@@ -190,6 +190,12 @@ khoảng 1/3 giữa là hình -> LED không full. PIP bị y hệt (khung bị b
 - Dời vị trí từng hàng (chỉ trên web): `ox` / `oy` (px, ±1920 / ±1080). Lấy theo dòng đầu hàng, các dòng "cùng hàng" đi theo (nhóm). Python ghi `\lpxN\lpyN` ở đầu hàng, `text_lines` có `ox`/`oy` (cả dòng cùng hàng). Lua `apply_row_offsets()` (chỉ lúc gửi OSD, không lúc đo) tách event thành vài bản giống hệt, mỗi bản chỉ hiện các hàng cùng độ dời (hàng khác `\alpha&HFF&`, giữ đúng trạng thái mờ dần), cộng độ dời vào `\pos` và `\clip`/`\iclip`. Không hàng nào dời thì không tách.
 - Kèm sửa: Cầu vồng giờ vẽ từ `ass` (đúng tên đang chọn, đủ dòng/phông/cỡ) thay vì `text_raw`; Gõ chữ giữ xuống dòng của bố cục nhiều dòng.
 
+### 6 kiểu chữ VJ + màn khoá logo
+
+- `marquee.lua` `render_effect`: thêm `beat_pulse` (phình theo nhịp 72–180/phút + lớp chớp trắng), `rgb_split` (2 bóng đỏ/xanh lơ trôi êm hai bên), `letter_drop` (từng chữ rơi + nảy, mỗi chữ 1 event như Lượn sóng, chỉ lúc đang rơi), `echo_trail` (đung đưa ngang + 3 bóng mờ), `color_wave` (1 event, màu từng chữ, đổi 15 lần/giây), `blinds` (8 lá `\clip` mở lần lượt, chỉ trong lúc mở). Cả 6 vào `HEAVY_EFFECTS` (vẽ 30/giây); `color_wave`, `letter_drop` vào `OWN_FADE`. Đường vẽ 1 hàng giờ dùng 2 bảng này thay vì danh sách viết tay.
+- `gui.py`: thêm vào `TEXT_EFFECTS` / `TEXT_EFFECT_NAMES` (HMI ◀ ▶, web, hiệu ứng từng hàng tự có).
+- Màn khoá HMI: `lock_loop` mỗi giây, khoá khi để yên `hmi_lock_sec` giây (bước 0/15/30/60/120/300, mặc định 30, 0 = không tự khoá) và không có cửa sổ nào đang giữ chạm (Cài đặt, căn cảm ứng). Chạm ở mọi cửa sổ đặt lại đồng hồ (`bind_all`). Màn khoá là Toplevel đen giữ chạm; logo = `logo.png`/`.gif`/`.jpg` ở gốc USB, không có thì `assets/logo.png`, không có nữa thì vòng tròn chữ HT. Có Pillow thì đọc mọi định dạng và thu nhỏ mịn, không có thì tk đọc PNG/GIF. Bấm giữ trong vùng logo 2 giây (vòng tiến độ) mới mở. `hmi_lock_sec` lưu USB, Lưu trên web giữ nguyên.
+
 ## 3. Cách kiểm tra trên Pi + LED
 
 1. `git fetch && git checkout fix/portrait-led-full`, khởi động lại service
@@ -219,6 +225,8 @@ khoảng 1/3 giữa là hình -> LED không full. PIP bị y hệt (khung bị b
 17. Lượn sóng: chữ phải xếp giống hệt chữ tĩnh (thử cả bố cục tiêu đề + tên); xem `mpv --version` (cần 0.33 trở lên để đo chữ thật)
 18. Phông cưới: chọn bố cục, đổi phông/cỡ/màu từng dòng, thêm/xoá/đổi chỗ dòng, Lưu; xem LED với Đứng yên, Lượn sóng, Từng từ bật. Phông phải có trên Pi (danh sách phông của web), không có thì libass tự thay phông khác; thử tick "Cùng hàng với dòng trên" và nút "Xoá chữ, giữ kiểu"; chỉnh Ngang % / Dọc % một dòng (chỉ dòng đó co giãn) và Dời ngang / dọc một hàng (cả nhóm cùng hàng đi theo), xem với Đứng yên, Lượn sóng, Chạy đuổi, Mờ dần VÀO/RA, Cầu vồng
 19. Tiêu đề + tên: chỉnh 2 hàng (phông, cỡ, màu, Ngang/Dọc %, Dời, hiệu ứng riêng mỗi hàng), Lưu; xem LED hàng 1 Thở sáng + hàng 2 Lượn sóng; bật danh sách tên + Tự chuyển tên 5 giây (bấm AUTO nhiều lần xem đổi mốc), xem tên đổi và vòng lại; bấm RA thì dừng đếm; nút AUTO trên màn cảm ứng và trên web điều khiển; chạm ô HIỆU ỨNG / KIỂU VIỀN trên màn cảm ứng chọn Hàng 1, Hàng 2 rồi ◀ ▶; xem CPU khi cả 2 hàng là hiệu ứng nặng
+20. 6 kiểu chữ VJ mới (đập theo nhịp, tách màu RGB, rơi từng chữ, vệt bóng, sóng màu, cửa chớp): thử từng kiểu, cả 1 hàng và Tiêu đề + tên mỗi hàng 1 kiểu, bấm FPS/CPU khi đang phát video 1080p
+21. Màn khoá: để yên 30 giây xem hiện logo; chạm ngoài logo không mở; giữ logo dưới 2 giây không mở, đủ 2 giây thì mở; Cài đặt > Khoá và Tự khoá (bấm đổi mốc, tắt máy bật lại vẫn giữ); chép logo.png vào gốc USB rồi bấm USB, khoá lại xem logo
     video 1080p; glitch và quét sáng là 2 cái tốn nhất.
 
 ## 4. Chưa xác minh
