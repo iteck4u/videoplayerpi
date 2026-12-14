@@ -1,4 +1,5 @@
 import os, tkinter as tk, logging, threading, json, urllib.parse, base64, shutil, re, tempfile, socket, subprocess, time, math, queue
+import ctypes, ctypes.util, struct
 from tkinter import messagebox
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from usb_scan import find_usb_path, get_media_files_from_folder, IMAGE_EXTENSIONS, VIDEO_EXTENSIONS, CATEGORIES
@@ -349,12 +350,112 @@ def save_config_fields(updates, recompose=False):
 
 # ------------------------------------------------------------------ căn chỉnh cảm ứng
 # Màn 3.5" (tft35a, chip ADS7846) đi qua X bằng driver evdev. Căn bằng thuộc tính chuẩn của X
-# "Coordinate Transformation Matrix" (evdev lẫn libinput đều có), đặt qua lệnh xinput.
+# "Coordinate Transformation Matrix" (evdev lẫn libinput đều có), đặt bằng cách gọi thẳng libXi
+# qua ctypes (Pi không cần cài lệnh xinput); có lệnh xinput thì dùng làm dự phòng.
 # Ma trận được lưu trong cấu hình (key "touch_cal") nên đi kèm file haituevent_config.json trên
 # USB: phân vùng hệ thống bị khoá chỉ đọc vẫn không mất, mỗi lần khởi động app tự áp lại.
 TOUCH_PROP = "Coordinate Transformation Matrix"
 TOUCH_IDENTITY = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
 TOUCH_NAME_RE = re.compile(r"ads7846|xpt2046|touch|stmpe|ft5x|goodix|ili2|tsc2007", re.I)
+
+# ---- bản ctypes (không cần lệnh xinput): gọi thẳng libX11 + libXi ----
+
+class _XIDeviceInfo(ctypes.Structure):
+    _fields_ = [("deviceid", ctypes.c_int), ("name", ctypes.c_char_p), ("use", ctypes.c_int),
+                ("attachment", ctypes.c_int), ("enabled", ctypes.c_int), ("num_classes", ctypes.c_int),
+                ("classes", ctypes.c_void_p)]
+
+_XI_LIBS = None
+
+def _xi_libs():
+    """(libX11, libXi) hoặc None nếu máy không có thư viện."""
+    global _XI_LIBS
+    if _XI_LIBS is None:
+        try:
+            x11 = ctypes.CDLL(ctypes.util.find_library("X11") or "libX11.so.6")
+            xi = ctypes.CDLL(ctypes.util.find_library("Xi") or "libXi.so.6")
+            x11.XOpenDisplay.restype = ctypes.c_void_p
+            x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+            x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+            x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            x11.XInternAtom.restype = ctypes.c_ulong
+            x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+            x11.XFree.argtypes = [ctypes.c_void_p]
+            xi.XIQueryVersion.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)]
+            xi.XIQueryDevice.restype = ctypes.POINTER(_XIDeviceInfo)
+            xi.XIQueryDevice.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
+            xi.XIFreeDeviceInfo.argtypes = [ctypes.POINTER(_XIDeviceInfo)]
+            xi.XIGetProperty.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ulong, ctypes.c_long, ctypes.c_long,
+                                         ctypes.c_int, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong),
+                                         ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_ulong),
+                                         ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_void_p)]
+            xi.XIChangeProperty.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong,
+                                            ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+            _XI_LIBS = (x11, xi)
+        except (OSError, AttributeError):
+            _XI_LIBS = False
+    return _XI_LIBS or None
+
+class _XDisplay:
+    def __enter__(self):
+        libs = _xi_libs()
+        if not libs:
+            raise OSError("no libXi")
+        self.x11, self.xi = libs
+        self.dpy = self.x11.XOpenDisplay(None)
+        if not self.dpy:
+            raise OSError("cannot open display")
+        major, minor = ctypes.c_int(2), ctypes.c_int(0)
+        if self.xi.XIQueryVersion(self.dpy, ctypes.byref(major), ctypes.byref(minor)) != 0:
+            self.x11.XCloseDisplay(self.dpy)
+            raise OSError("no XInput2")
+        return self
+    def __exit__(self, *exc):
+        self.x11.XCloseDisplay(self.dpy)
+        return False
+    def devices(self):
+        """[(id, tên)] các thiết bị trỏ con (slave pointer) đang bật."""
+        n = ctypes.c_int(0)
+        info = self.xi.XIQueryDevice(self.dpy, 0, ctypes.byref(n))  # 0 = XIAllDevices
+        out = []
+        try:
+            for i in range(n.value):
+                d = info[i]
+                if d.use == 3 and d.enabled:  # 3 = XISlavePointer
+                    out.append((d.deviceid, (d.name or b"").decode("utf-8", "replace")))
+        finally:
+            if info:
+                self.xi.XIFreeDeviceInfo(info)
+        return out
+    def device_id(self, name):
+        for did, dname in self.devices():
+            if dname == name:
+                return did
+        return None
+    def get_matrix(self, did):
+        prop = self.x11.XInternAtom(self.dpy, TOUCH_PROP.encode(), 1)
+        if not prop:
+            return None
+        t, fmt, n, after, data = ctypes.c_ulong(), ctypes.c_int(), ctypes.c_ulong(), ctypes.c_ulong(), ctypes.c_void_p()
+        if self.xi.XIGetProperty(self.dpy, did, prop, 0, 9, 0, 0, ctypes.byref(t), ctypes.byref(fmt),
+                                 ctypes.byref(n), ctypes.byref(after), ctypes.byref(data)) != 0:
+            return None
+        try:
+            if fmt.value != 32 or n.value != 9 or not data.value:
+                return None
+            # Với XI2, dữ liệu format 32 nằm liền 32 bit một (không phải long như Xlib cổ điển).
+            raw = ctypes.string_at(data.value, 9 * 4)
+            return list(struct.unpack("=9f", raw))
+        finally:
+            if data.value:
+                self.x11.XFree(data)
+    def set_matrix(self, did, m):
+        prop = self.x11.XInternAtom(self.dpy, TOUCH_PROP.encode(), 0)
+        ftype = self.x11.XInternAtom(self.dpy, b"FLOAT", 0)
+        buf = ctypes.create_string_buffer(struct.pack("=9f", *[float(v) for v in m]), 9 * 4)
+        self.xi.XIChangeProperty(self.dpy, did, prop, ftype, 32, 0, buf, 9)  # 0 = PropModeReplace
+        self.x11.XSync(self.dpy, 0)
+        return self.get_matrix(did) is not None
 
 def _xinput(args, timeout=3):
     try:
@@ -363,20 +464,37 @@ def _xinput(args, timeout=3):
     except (OSError, subprocess.SubprocessError):
         return None, ""  # máy chưa có lệnh xinput
 
-def find_touch_device(preferred=None):
-    """Tên thiết bị cảm ứng trong X, None nếu không thấy (hoặc không có lệnh xinput)."""
+def list_pointer_devices():
+    """Tên các thiết bị trỏ trong X. Ưu tiên gọi thẳng libXi; máy nào có lệnh xinput thì dùng làm dự phòng."""
+    try:
+        with _XDisplay() as d:
+            return [n for _, n in d.devices()]
+    except OSError:
+        pass
     code, out = _xinput(["list", "--name-only"])
-    if code != 0:
-        return None
-    names = [n.strip() for n in out.splitlines() if n.strip()]
+    return [n.strip() for n in out.splitlines() if n.strip()] if code == 0 else []
+
+def find_touch_device(preferred=None):
+    """Tên thiết bị cảm ứng trong X, None nếu không thấy."""
+    names = list_pointer_devices()
     if preferred and preferred in names:
         return preferred
     for n in names:
         if TOUCH_NAME_RE.search(n) and "xtest" not in n.lower():
             return n
-    return None
+    # Máy kiosk chỉ có 1 thiết bị trỏ thật (màn cảm ứng) thì lấy luôn nó.
+    real = [n for n in names if "xtest" not in n.lower() and "virtual core" not in n.lower()
+            and not re.search(r"keyboard|mouse|consumer|system control|power button", n, re.I)]
+    return real[0] if len(real) == 1 else None
 
 def get_touch_matrix(dev):
+    try:
+        with _XDisplay() as d:
+            did = d.device_id(dev)
+            if did is not None:
+                return d.get_matrix(did)
+    except OSError:
+        pass
     code, out = _xinput(["list-props", dev])
     if code != 0:
         return None
@@ -390,6 +508,13 @@ def get_touch_matrix(dev):
     return None
 
 def set_touch_matrix(dev, m):
+    try:
+        with _XDisplay() as d:
+            did = d.device_id(dev)
+            if did is not None:
+                return d.set_matrix(did, m)
+    except OSError:
+        pass
     code, _ = _xinput(["set-prop", dev, TOUCH_PROP] + [f"{float(v):.6f}" for v in m])
     return code == 0
 
@@ -3754,8 +3879,10 @@ class HMIApp:
         """Màn mở đầu: bắt đầu căn / về mặc định / đóng."""
         dev = find_touch_device((load_config().get("touch_cal") or {}).get("device"))
         if not dev:
+            names = list_pointer_devices()
             self.big_dialog(self.root, "KHÔNG THẤY CẢM ỨNG",
-                            "Máy không đọc được thiết bị cảm ứng qua lệnh xinput, nên chưa căn được.",
+                            "Không nhận ra màn cảm ứng nên chưa căn được.\nThiết bị đang thấy: "
+                            + (", ".join(names[:5]) if names else "không có"),
                             HMI_AMBER, [("ĐÓNG", HMI_CARD, None)])
             return
         pop = self._popup()

@@ -109,14 +109,15 @@ khoảng 1/3 giữa là hình -> LED không full. PIP bị y hệt (khung bị b
 
 ### Căn cảm ứng (HMI > Cài đặt > ✛ Căn cảm ứng)
 - Màn tft35a (ADS7846) qua X/evdev. Căn bằng thuộc tính X chuẩn "Coordinate Transformation
-  Matrix" đặt qua `xinput` (evdev và libinput đều có). Chạm 4 dấu + (10–12% từ mép), khớp
+  Matrix" (evdev và libinput đều có), đặt bằng ctypes gọi thẳng libX11 + libXi (Pi không có lệnh
+  `xinput`; libXi.so.6 có sẵn). Có lệnh `xinput` thì dùng làm dự phòng. Chạm 4 dấu + (10–12% từ mép), khớp
   ma trận affine bằng bình phương nhỏ nhất; sai số lớn hoặc ma trận vô lý thì bắt làm lại.
 - Sau khi áp phải bấm GIỮ trong 15 giây, không bấm thì trả ma trận cũ; 30 giây không chạm
   ở màn dấu + cũng trả về. "Về mặc định" đặt ma trận đơn vị và xoá bản căn.
 - Lưu ở key `touch_cal` {device, matrix} trong cấu hình, ghi kèm haituevent_config.json trên
   USB (phân vùng hệ thống khoá vẫn giữ). Áp lại ở `auto_start` và khi bấm USB. Lưu trên web
   giữ nguyên `touch_cal`.
-- Cần lệnh `xinput` trên Pi (gói xinput). Không có thì màn căn báo "không thấy cảm ứng".
+- Không nhận ra màn cảm ứng thì hộp thoại liệt kê tên các thiết bị trỏ đang thấy để dò.
 
 ### Trang web: tab Điều khiển (mặc định khi mở web)
 - `GET /api/remote` trả ảnh chụp trạng thái (bài đang phát, thời gian, thư mục, danh sách bài,
@@ -147,7 +148,7 @@ khoảng 1/3 giữa là hình -> LED không full. PIP bị y hệt (khung bị b
 11. Chữ VJ mới: thử chase, giải mã, bố cục tiêu đề + tên, danh sách tên TIẾP / LÙI trên HMI,
     chế độ bấm VÀO / RA. Bấm FPS/CPU khi chạy chase trên video 1080p.
 12. Web trên điện thoại: mở từng thẻ thu gọn, Lưu, xem HMI và LED đổi theo trong ~2 giây.
-13. `which xinput` có kết quả. Cài đặt > Căn cảm ứng: chạm 4 dấu +, bấm GIỮ; khởi động lại
+13. Cài đặt > Căn cảm ứng: chạm 4 dấu +, bấm GIỮ; khởi động lại
     (khoá chỉ đọc) và thử bấm các góc: vẫn đúng. Thử không bấm GIỮ: 15 giây sau trả về như cũ.
 14. Web tab Điều khiển trên điện thoại: đổi thư mục, chạm bài trong danh sách, tạm dừng, VÀO / RA,
     tên tiếp theo, âm lượng; màn cảm ứng và LED đổi theo trong khoảng 1 giây.
