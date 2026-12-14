@@ -59,6 +59,16 @@ def safe_int(raw, default, lo=None, hi=None):
         v = clamp(v, lo if lo is not None else v, hi if hi is not None else v)
     return v
 
+def safe_ratio_part(raw, default):
+    """Một vế tỉ lệ màn dọc (vd 2 hoặc 2.5 trong 2:3). Cho phép số lẻ, giới hạn 0.1..100."""
+    try:
+        v = float(str(raw).replace(",", "."))
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(v) or v <= 0:
+        return default
+    return round(clamp(v, 0.1, 100.0), 3)
+
 def normalize_mapping_geometry(raw_w, raw_h, raw_x, raw_y):
     """Keep Scale & Pad geometry inside the 1920x1080 output canvas."""
     w = safe_int(raw_w, 1920, lo=1, hi=1920)
@@ -157,24 +167,39 @@ def get_local_ip():
 def send_mpv_cmd(cmd_list, timeout=1.0):
     """Gửi 1 lệnh trực tiếp tới socket IPC của mpv, độc lập với luồng touchscreen
     (MPVBackend) — socket IPC của mpv hỗ trợ nhiều client kết nối đồng thời, nên trang
-    web có thể tự mở kết nối riêng để chỉnh âm lượng mà không cần đi qua HMIApp."""
+    web có thể tự mở kết nối riêng để chỉnh âm lượng mà không cần đi qua HMIApp.
+    FIX: đọc đến đúng dòng trả lời có request_id của lệnh này (trước đây lấy dòng đầu tiên
+    có chữ "data", có thể là event hoặc thiếu nếu trả lời đến chậm hơn 1 lần recv)."""
     if not os.path.exists(MPV_SOCKET):
         return None
+    s = None
     try:
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         s.settimeout(timeout)
         s.connect(MPV_SOCKET)
-        msg = json.dumps({"command": cmd_list}) + "\n"
-        s.sendall(msg.encode("utf-8"))
-        res = s.recv(4096)
-        s.close()
-        if res:
-            for line in res.decode("utf-8", errors="ignore").splitlines():
-                if "data" in line:
-                    try: return json.loads(line).get("data")
-                    except json.JSONDecodeError: continue
+        s.sendall((json.dumps({"command": cmd_list, "request_id": 1}) + "\n").encode("utf-8"))
+        deadline = time.monotonic() + timeout
+        buf = b""
+        while time.monotonic() < deadline:
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                try:
+                    obj = json.loads(line.decode("utf-8", errors="ignore"))
+                except ValueError:
+                    continue
+                if isinstance(obj, dict) and obj.get("request_id") == 1:
+                    return obj.get("data") if obj.get("error") == "success" else None
+            s.settimeout(max(0.01, deadline - time.monotonic()))
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
     except OSError:
         pass
+    finally:
+        if s is not None:
+            try: s.close()
+            except OSError: pass
     return None
 
 def get_volume():
@@ -717,6 +742,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     .file-empty { padding:18px; border:1px dashed #475569; border-radius:9px; color:#94a3b8; text-align:center; }
     @media (max-width:520px) { .file-manager-toolbar { align-items:stretch; } .file-item { grid-template-columns:36px minmax(0,1fr) auto; gap:8px; padding:8px; } .file-item-icon { width:36px; height:36px; } }
     body[data-active-tab="4"] button.save { display:none; }
+    .stepper { display:flex; gap:6px; align-items:stretch; margin-bottom:15px; }
+    .stepper input { margin:0; text-align:center; font-size:18px; }
+    .stepper button { width:52px; flex:0 0 52px; border:none; border-radius:6px; background:#0284c7; color:#fff; font-size:24px; font-weight:bold; cursor:pointer; }
+    .ratio-chip { flex:1; min-width:70px; padding:10px 6px; border:1px solid #0ea5e9; border-radius:8px; background:#0c4a6e; color:#e0f2fe; font-weight:bold; cursor:pointer; }
     .version-tag { display:inline-block; margin-left:8px; padding:3px 8px; border:1px solid #0ea5e9; border-radius:999px; color:#7dd3fc; font-size:12px; vertical-align:middle; }
     .save-notice { margin:0 0 12px; padding:10px 12px; border-radius:8px; font-size:13px; font-weight:600; }
     .release-notes { border-color:#0c4a6e; }
@@ -753,6 +782,31 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         document.getElementById('map_geometry').style.display = portrait ? 'none' : 'block';
         document.getElementById('map_offsets').style.display = portrait ? 'none' : 'block';
         document.getElementById('portrait_crop_help').style.display = portrait ? 'block' : 'none';
+        document.getElementById('portrait_ratio_box').style.display = portrait ? 'block' : 'none';
+        updatePortraitPreview();
+    }
+    function readRatioPart(id, fallback) {
+        const v = parseFloat(String(document.getElementById(id).value).replace(',', '.'));
+        return (isFinite(v) && v > 0) ? Math.min(100, Math.max(0.1, v)) : fallback;
+    }
+    function stepRatio(id, delta) {
+        const el = document.getElementById(id);
+        const v = readRatioPart(id, id === 'portrait_rw' ? 9 : 16);
+        el.value = Math.round(Math.min(100, Math.max(0.5, v + delta)) * 10) / 10;
+        updatePortraitPreview();
+    }
+    function setPortraitRatio(w, h) {
+        document.getElementById('portrait_rw').value = w;
+        document.getElementById('portrait_rh').value = h;
+        updatePortraitPreview();
+    }
+    function updatePortraitPreview() {
+        const rw = readRatioPart('portrait_rw', 9), rh = readRatioPart('portrait_rh', 16);
+        let r = Math.min(1920 / 1080, rw / rh);
+        let cw = Math.round(1080 * r), ch = 1080;
+        if (cw > 1920) { cw = 1920; ch = Math.round(1920 / r); }
+        document.getElementById('portrait_ratio_preview').textContent =
+            'Vùng cắt từ nguồn: ' + cw + '×' + ch + ' (tỉ lệ ' + rw + ':' + rh + ') → kéo ra 1920×1080 gửi processor.';
     }
     function constrainMappingGeometry() {
         const w = document.getElementById('map_w');
@@ -786,6 +840,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         document.getElementById('post_mode').value = document.getElementById('video_mode').value;
         ['w', 'h', 'x', 'y'].forEach(k => document.getElementById('post_'+k).value = document.getElementById('map_'+k).value);
         document.getElementById('post_scale_mode').value = document.getElementById('scale_mode').value;
+        document.getElementById('post_portrait_rw').value = readRatioPart('portrait_rw', 9);
+        document.getElementById('post_portrait_rh').value = readRatioPart('portrait_rh', 16);
         document.getElementById('post_effect').value = document.getElementById('global_effect').value;
         document.getElementById('post_speed').value = document.getElementById('global_speed').value;
         document.getElementById('post_text_raw').value = document.querySelector('.text').value;
@@ -1041,7 +1097,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             <select id="video_mode" onchange="handleMappingModeChange()">
                 <option value="full" ___MODE_FULL___>Tràn viền (1920x1080)</option>
                 <option value="crop" ___MODE_CROP___>Mapping PIP (Scale & Pad HDMI)</option>
-                <option value="portrait_crop" ___MODE_PORTRAIT___>Màn dọc (crop giữa 9:16, phủ toàn output 1920×1080)</option>
+                <option value="portrait_crop" ___MODE_PORTRAIT___>Theo tỉ lệ màn LED (màn dọc / gần vuông — cắt giữa, xuất 1920×1080)</option>
             </select>
             <div class="row" id="map_geometry">
                 <div><label>Ngang (W):</label><input type="number" id="map_w" min="1" max="1920" value="___VAL_W___" onchange="constrainMappingGeometry()"></div>
@@ -1052,7 +1108,22 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 <div><label>Lệch Trên (Y):</label><input type="number" id="map_y" min="0" max="1080" value="___VAL_Y___" onchange="constrainMappingGeometry()"></div>
             </div>
             <p style="margin:-6px 0 12px;color:#94a3b8;font-size:12px;">Scale &amp; Pad giữ vùng trong output 1920×1080; X/Y sẽ được giới hạn để W/H không tràn khỏi khung.</p>
-            <p id="portrait_crop_help" style="display:none;color:#94a3b8;font-size:12px;">Crop giữa nguồn theo khung 9:16, sau đó kéo giãn phủ kín output HDMI 1920×1080. Chế độ này không dùng W/H/X/Y; processor LED tiếp tục xoay/map output như hiện tại.</p>
+            <div id="portrait_ratio_box" style="display:none;">
+                <label>📏 Tỉ lệ màn LED (Rộng : Cao) — nhập theo mét hoặc theo pixel đều được, vd 2 : 3 hoặc 3 : 2,5:</label>
+                <div class="row">
+                    <div><label>Rộng:</label><div class="stepper"><button type="button" onclick="stepRatio('portrait_rw',-0.5)">−</button><input type="number" id="portrait_rw" min="0.1" max="100" step="0.1" value="___VAL_PRW___" oninput="updatePortraitPreview()"><button type="button" onclick="stepRatio('portrait_rw',0.5)">+</button></div></div>
+                    <div><label>Cao:</label><div class="stepper"><button type="button" onclick="stepRatio('portrait_rh',-0.5)">−</button><input type="number" id="portrait_rh" min="0.1" max="100" step="0.1" value="___VAL_PRH___" oninput="updatePortraitPreview()"><button type="button" onclick="stepRatio('portrait_rh',0.5)">+</button></div></div>
+                </div>
+                <div style="display:flex;gap:8px;flex-wrap:wrap;margin:-6px 0 12px;">
+                    <button type="button" class="ratio-chip" onclick="setPortraitRatio(2,3)">2 × 3</button>
+                    <button type="button" class="ratio-chip" onclick="setPortraitRatio(3,4)">3 × 4</button>
+                    <button type="button" class="ratio-chip" onclick="setPortraitRatio(9,16)">9 : 16</button>
+                    <button type="button" class="ratio-chip" onclick="setPortraitRatio(1,2)">1 × 2</button>
+                    <button type="button" class="ratio-chip" onclick="setPortraitRatio(1,1)">Vuông</button>
+                </div>
+                <p id="portrait_ratio_preview" style="margin:0 0 12px;color:#7dd3fc;font-size:13px;"></p>
+            </div>
+            <p id="portrait_crop_help" style="display:none;color:#94a3b8;font-size:12px;">Cắt giữa nguồn đúng tỉ lệ màn LED ở trên, rồi kéo giãn phủ kín output HDMI 1920×1080 (tín hiệu ra processor luôn 1920×1080). Processor LED map toàn khung vào màn dọc nên hình về đúng tỉ lệ, không méo. Video quay dọc bằng điện thoại được tự xoay đúng chiều. Chế độ này không dùng W/H/X/Y.</p>
             <label>📐 Kích thước hiển thị video (giữ cố định, lưu vào USB — không cần chỉnh lại khi tắt/bật máy):</label>
             <select id="scale_mode">
                 <option value="0" ___SCALE_0___>Gốc (giữ tỉ lệ, có thể có viền đen)</option>
@@ -1258,7 +1329,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 <h4 style="margin:0;color:#38bdf8;">📋 VERSION 2.0 — GHI CHÚ CẬP NHẬT</h4>
                 <ul>
                     <li>Mapping Scale &amp; Pad được giới hạn trong khung 1920×1080 và áp dụng lại khi chuyển media.</li>
-                    <li>Thêm chế độ crop giữa màn dọc 9:16, xuất phủ toàn khung 1920×1080.</li>
+                    <li>Chế độ "Theo tỉ lệ màn LED": chỉnh tỉ lệ màn (vd 2×3, 3×2,5) trên web và màn cảm ứng, luôn phủ kín output 1920×1080; tự xoay video quay dọc bằng điện thoại.</li>
+                    <li>Sửa lỗi Mapping PIP / Màn dọc ra HDMI không kín khung (hình bị thu nhỏ, viền đen).</li>
                     <li>Hỗ trợ tải và phát ảnh rời cùng video; ảnh tự chuyển sau 10 giây.</li>
                     <li>Làm mới quản lý file, tăng vùng bấm điều hướng và bổ sung FPS/CPU.</li>
                 </ul>
@@ -1337,6 +1409,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <input type="hidden" name="w" id="post_w"><input type="hidden" name="h" id="post_h">
         <input type="hidden" name="x" id="post_x"><input type="hidden" name="y" id="post_y">
         <input type="hidden" name="scale_mode" id="post_scale_mode">
+        <input type="hidden" name="portrait_rw" id="post_portrait_rw"><input type="hidden" name="portrait_rh" id="post_portrait_rh">
         <input type="hidden" name="effect" id="post_effect">
         <input type="hidden" name="speed" id="post_speed">
         <input type="hidden" name="text_raw" id="post_text_raw">
@@ -1395,6 +1468,7 @@ class WebHandler(BaseHTTPRequestHandler):
         
         config = {
             "mode": "full", "w": 1920, "h": 1080, "x": 0, "y": 0, "scale_mode": 0,
+            "portrait_rw": 9, "portrait_rh": 16,
             "effect": "static", "speed": 5, "text_raw": "Màn Hình Led Hải Tú", 
             "font": "Arial Black", "color": "#00ffff", "size": 80, "border": "thick_black",
             "pos_v": "bottom", "pos_h": "center", "pos_margin": 80, "fade": "on", "fade_duration": 0.3,
@@ -1416,6 +1490,8 @@ class WebHandler(BaseHTTPRequestHandler):
         html = html.replace("___VAL_H___", str(config.get('h', 1080)))
         html = html.replace("___VAL_X___", str(config.get('x', 0)))
         html = html.replace("___VAL_Y___", str(config.get('y', 0)))
+        html = html.replace("___VAL_PRW___", str(safe_ratio_part(config.get('portrait_rw', 9), 9)))
+        html = html.replace("___VAL_PRH___", str(safe_ratio_part(config.get('portrait_rh', 16), 16)))
         sm = safe_int(config.get('scale_mode', 0), 0, lo=0, hi=2)
         html = html.replace("___SCALE_0___", "selected" if sm == 0 else "")
         html = html.replace("___SCALE_1___", "selected" if sm == 1 else "")
@@ -1689,6 +1765,8 @@ class WebHandler(BaseHTTPRequestHandler):
             "x": map_x,
             "y": map_y,
             "scale_mode": safe_int(parsed.get('scale_mode', ['0'])[0], 0, lo=0, hi=2),
+            "portrait_rw": safe_ratio_part(parsed.get('portrait_rw', ['9'])[0], 9),
+            "portrait_rh": safe_ratio_part(parsed.get('portrait_rh', ['16'])[0], 16),
             "effect": effect,
             "speed": speed,
             "text_raw": text_raw,
@@ -2059,119 +2137,328 @@ def start_web_server():
     server = HTTPServer(('0.0.0.0', 8080), WebHandler)
     server.serve_forever()
 
+# ---------------------------------------------------------------------------------------------
+# GIAO DIỆN CẢM ỨNG 480x320 (HMI)
+# Bố cục mới (v2.1): chữ to, nút cao, trạng thái đổi màu theo tình huống để nhìn lướt trong show.
+#   Hàng 1: trạng thái (xanh = đang phát, vàng = tạm dừng, xám = dừng, đỏ = lỗi) + nút cài đặt
+#   Hàng 2: 4 mục phát, mục đang phát sáng màu, mục khác tối đi
+#   Hàng 3: tên bài + thời gian + thanh tua to
+#   Hàng 4: ◀◀ | PAUSE/PLAY | STOP | ▶▶
+#   Hàng 5: MÀN (chế độ hiển thị + tỉ lệ dọc) | SIZE | CHỮ bật/tắt | LẶP | USB
+#   Còn lại: danh sách bài
+# ---------------------------------------------------------------------------------------------
+HMI_FONT = "DejaVu Sans"
+HMI_BG = "#0b1220"
+HMI_PANEL = "#1e293b"
+
+# (tên nút, màu khi đang phát, màu khi không chọn, thư mục)
+HMI_CATEGORIES = [
+    ("DJ", "#ef4444", "#5b1a1a", "DJ"),
+    ("BOLERO", "#0ea5e9", "#0c3a52", "Bolero"),
+    ("ẢNH CƯỚI", "#ec4899", "#5a1d3c", "AnhCuoi"),
+    ("HIỆU ỨNG", "#8b5cf6", "#35215f", "HieuUng"),
+]
+
+# Chế độ hiển thị (field "mode" trong led_mapping.json) — dùng chung với trang web.
+HMI_VIDEO_MODES = [
+    ("full", "TRÀN VIỀN 16:9", "Phát nguyên khung 1920×1080"),
+    ("crop", "PIP", "Vùng W/H/X/Y đã chỉnh trên web"),
+    ("portrait_crop", "THEO TỈ LỆ MÀN LED", "Màn dọc / gần vuông: cắt giữa đúng tỉ lệ, xuất 1920×1080"),
+]
+PORTRAIT_PRESETS = [(2, 3), (3, 4), (9, 16), (1, 2)]
+
+def fmt_ratio_part(v):
+    v = round(float(v), 1)
+    return str(int(v)) if v == int(v) else str(v).replace(".", ",")  # 2,5 kiểu Việt
+
+
 class HMIApp:
     def __init__(self, root):
         self.root = root
         self.root.title("Trình phát video HaiTuEvent.com")
         self.root.geometry("480x320")
-        self.root.configure(bg="#0f172a")
+        self.root.configure(bg=HMI_BG)
         self.root.attributes('-fullscreen', True)
         self.root.config(cursor="none")
 
         self.player = MPVBackend()
         self.current_usb_path = None
-        self.current_folder = "DJ"
+        self.current_folder = None
         self.current_videos_list = []
-        
+
         self.is_paused = False
         self.is_single_loop = False
-        # FIX: trước đây scale_mode luôn reset về 0 (GỐC) mỗi khi tắt/bật máy, phải chỉnh lại
-        # tay. Giờ đọc lại giá trị đã lưu trong led_mapping.json để giữ nguyên qua các lần khởi động.
-        self.scale_mode = clamp(safe_int(load_config().get('scale_mode', 0), 0), 0, 2)
         self.is_seeking = False
-        
+        self._tick = 0
+        self._save_jobs = {}
+
+        cfg = load_config()
+        # FIX (giữ từ bản trước): scale_mode đọc lại từ led_mapping.json để không reset khi bật máy.
+        self.scale_mode = clamp(safe_int(cfg.get('scale_mode', 0), 0), 0, 2)
+        self.video_mode = cfg.get('mode', 'full') if cfg.get('mode') in ("full", "crop", "portrait_crop") else "full"
+        self.portrait_rw = safe_ratio_part(cfg.get('portrait_rw', 9), 9)
+        self.portrait_rh = safe_ratio_part(cfg.get('portrait_rh', 16), 16)
+        self.text_enabled = cfg.get('text_enabled', 'off') == 'on'
+
         threading.Thread(target=start_web_server, daemon=True).start()
         self.setup_ui()
+        self.refresh_toggle_buttons()
         self.root.after(500, self.update_info_loop)
         self.root.after(1000, self.auto_start)
 
+    # ------------------------------------------------------------------ dựng giao diện
+    def _btn(self, parent, text, bg, command, fg="white", size=11, **kw):
+        return tk.Button(parent, text=text, bg=bg, fg=fg, activebackground=bg, activeforeground=fg,
+                         font=(HMI_FONT, size, "bold"), bd=0, highlightthickness=0, relief=tk.FLAT,
+                         command=command, **kw)
+
     def setup_ui(self):
-        frame_top = tk.Frame(self.root, bg="#1e293b")
+        # Hàng 1: trạng thái
+        frame_top = tk.Frame(self.root, bg=HMI_PANEL, height=34)
         frame_top.pack(fill=tk.X, side=tk.TOP)
-        
-        self.btn_scale = tk.Button(frame_top, text=SCALE_MODES[self.scale_mode][2], font=("Arial", 8, "bold"), bg=SCALE_MODES[self.scale_mode][3], fg="white", command=self.toggle_scale, bd=0, padx=5, pady=2)
-        self.btn_scale.pack(side=tk.LEFT, padx=5, pady=2)
+        frame_top.pack_propagate(False)
+        self.lbl_status = tk.Label(frame_top, text="SẴN SÀNG", font=(HMI_FONT, 12, "bold"),
+                                   bg=HMI_PANEL, fg="#22c55e", anchor="w")
+        self.lbl_status.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=8)
+        self._btn(frame_top, "⚙ CÀI ĐẶT", "#475569", self.open_settings, size=10, padx=10).pack(side=tk.RIGHT, fill=tk.Y)
 
-        self.lbl_status = tk.Label(frame_top, text="HaiTuEvent.com SẴN SÀNG", font=("Arial", 10, "bold"), bg="#1e293b", fg="#00ff00")
-        self.lbl_status.pack(side=tk.LEFT, expand=True, pady=2)
-        
-        btn_settings = tk.Button(frame_top, text="⚙️ CÀI ĐẶT", font=("Arial", 8, "bold"), bg="#475569", fg="white", bd=0, command=self.open_settings, padx=5, pady=2)
-        btn_settings.pack(side=tk.RIGHT, padx=5, pady=2)
+        # Hàng 2: mục phát
+        frame_cat = tk.Frame(self.root, bg=HMI_BG, height=46)
+        frame_cat.pack(fill=tk.X, padx=3, pady=(4, 2))
+        frame_cat.pack_propagate(False)
+        self.cat_buttons = {}
+        for text, on_color, off_color, cat in HMI_CATEGORIES:
+            b = self._btn(frame_cat, text, off_color, lambda c=cat: self.play_category(c), size=11)
+            b.pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
+            self.cat_buttons[cat] = (b, on_color, off_color)
 
-        frame_btn = tk.Frame(self.root, bg="#0f172a")
-        frame_btn.pack(fill=tk.X, padx=4, pady=5)
-        btn_specs = [("DJ", "#dc2626", "DJ"), ("BOLERO", "#0284c7", "Bolero"), ("ẢNH CƯỚI", "#db2777", "AnhCuoi"), ("HIỆU ỨNG", "#7c3aed", "HieuUng")]
-        for text, color, cat in btn_specs:
-            tk.Button(frame_btn, text=text, font=("Arial", 11, "bold"), bg=color, fg="white", height=2, command=lambda c=cat: self.play_category(c)).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=2)
-
-        frame_ctrl = tk.Frame(self.root, bg="#0f172a")
-        frame_ctrl.pack(fill=tk.X, padx=2, pady=2)
-        tk.Button(frame_ctrl, text="▲", bg="#0284c7", fg="white", activebackground="#38bdf8", font=("Arial", 20, "bold"), height=2, command=self.prev_track).pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2, pady=2)
-        self.btn_loop = tk.Button(frame_ctrl, text="LẶP: DS", font=("Arial", 8, "bold"), bg="#2563eb", fg="white", command=self.toggle_loop_mode)
-        self.btn_loop.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=1)
-        self.btn_pause = tk.Button(frame_ctrl, text="PAUSE", font=("Arial", 8, "bold"), bg="#eab308", command=self.toggle_pause)
-        self.btn_pause.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=1)
-        tk.Button(frame_ctrl, text="STOP", bg="#ef4444", fg="white", font=("Arial", 8, "bold"), command=self.stop).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=1)
-        tk.Button(frame_ctrl, text="▼", bg="#0284c7", fg="white", activebackground="#38bdf8", font=("Arial", 20, "bold"), height=2, command=self.next_track).pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2, pady=2)
-        tk.Button(frame_ctrl, text="USB", font=("Arial", 9, "bold"), bg="#16a34a", fg="white", command=self.reload_usb).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=1)
-
-        frame_info = tk.Frame(self.root, bg="#1e293b", padx=6, pady=2)
-        frame_info.pack(fill=tk.X, padx=4, pady=2)
-        
-        frame_labels = tk.Frame(frame_info, bg="#1e293b")
-        frame_labels.pack(fill=tk.X)
-        self.lbl_now_playing = tk.Label(frame_labels, text="Đang phát: Chưa chọn", font=("Arial", 9, "bold"), bg="#1e293b", fg="#f59e0b", anchor="w")
+        # Hàng 3: đang phát + thời gian + thanh tua
+        frame_info = tk.Frame(self.root, bg=HMI_PANEL)
+        frame_info.pack(fill=tk.X, padx=5, pady=2)
+        frame_labels = tk.Frame(frame_info, bg=HMI_PANEL)
+        frame_labels.pack(fill=tk.X, padx=6)
+        self.lbl_now_playing = tk.Label(frame_labels, text="Chưa chọn bài", font=(HMI_FONT, 10, "bold"),
+                                        bg=HMI_PANEL, fg="#fbbf24", anchor="w")
         self.lbl_now_playing.pack(side=tk.LEFT, expand=True, fill=tk.X)
-        self.lbl_time = tk.Label(frame_labels, text="00:00 / 00:00", font=("Arial", 10, "bold"), bg="#1e293b", fg="#00ff00")
+        self.lbl_time = tk.Label(frame_labels, text="00:00 / 00:00", font=(HMI_FONT, 12, "bold"),
+                                 bg=HMI_PANEL, fg="#22c55e")
         self.lbl_time.pack(side=tk.RIGHT)
-        
         self.progress_var = tk.DoubleVar()
-        self.scale_progress = tk.Scale(frame_info, variable=self.progress_var, orient=tk.HORIZONTAL, showvalue=0, bg="#1e293b", fg="#0ea5e9", troughcolor="#334155", highlightthickness=0, bd=0, sliderlength=15, width=12)
-        self.scale_progress.pack(fill=tk.X, pady=(2, 0))
+        self.scale_progress = tk.Scale(frame_info, variable=self.progress_var, orient=tk.HORIZONTAL, showvalue=0,
+                                       bg=HMI_PANEL, troughcolor="#334155", activebackground="#38bdf8",
+                                       highlightthickness=0, bd=0, sliderlength=34, width=18, from_=0, to=1)
+        self.scale_progress.pack(fill=tk.X, padx=4, pady=(0, 3))
         self.scale_progress.bind("<Button-1>", lambda e: setattr(self, 'is_seeking', True))
         self.scale_progress.bind("<ButtonRelease-1>", self.on_scale_release)
 
-        frame_list = tk.Frame(self.root, bg="#0f172a")
-        frame_list.pack(expand=True, fill=tk.BOTH, padx=4, pady=2)
-        scrollbar = tk.Scrollbar(
-            frame_list, width=36, borderwidth=2, troughcolor="#1e293b",
-            bg="#475569", activebackground="#38bdf8",
-        )
+        # Hàng 4: điều khiển phát
+        frame_ctrl = tk.Frame(self.root, bg=HMI_BG, height=50)
+        frame_ctrl.pack(fill=tk.X, padx=3, pady=2)
+        frame_ctrl.pack_propagate(False)
+        self._btn(frame_ctrl, "◀◀", "#0284c7", self.prev_track, size=16).pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
+        self.btn_pause = self._btn(frame_ctrl, "❚❚ PAUSE", "#eab308", self.toggle_pause, fg="black", size=13)
+        self.btn_pause.pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
+        self._btn(frame_ctrl, "■ STOP", "#dc2626", self.stop, size=13).pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
+        self._btn(frame_ctrl, "▶▶", "#0284c7", self.next_track, size=16).pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
+
+        # Hàng 5: chế độ
+        frame_mode = tk.Frame(self.root, bg=HMI_BG, height=40)
+        frame_mode.pack(fill=tk.X, padx=3, pady=2)
+        frame_mode.pack_propagate(False)
+        self.btn_video_mode = self._btn(frame_mode, "MÀN", "#0f766e", self.open_mode_panel, size=9)
+        self.btn_video_mode.pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
+        self.btn_scale = self._btn(frame_mode, "SIZE", "#8b5cf6", self.toggle_scale, size=9)
+        self.btn_scale.pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
+        self.btn_text = self._btn(frame_mode, "CHỮ", "#475569", self.toggle_text, size=9)
+        self.btn_text.pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
+        self.btn_loop = self._btn(frame_mode, "LẶP: DS", "#2563eb", self.toggle_loop_mode, size=9)
+        self.btn_loop.pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
+        self._btn(frame_mode, "USB", "#16a34a", self.reload_usb, size=9).pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
+
+        # Danh sách bài
+        frame_list = tk.Frame(self.root, bg=HMI_BG)
+        frame_list.pack(expand=True, fill=tk.BOTH, padx=5, pady=(2, 4))
+        scrollbar = tk.Scrollbar(frame_list, width=40, borderwidth=0, troughcolor=HMI_PANEL,
+                                 bg="#475569", activebackground="#38bdf8")
         scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
-        self.listbox = tk.Listbox(frame_list, font=("Arial", 12), bg="#1e293b", fg="white", selectbackground="#0284c7", yscrollcommand=scrollbar.set)
+        self.listbox = tk.Listbox(frame_list, font=(HMI_FONT, 13), bg=HMI_PANEL, fg="white", bd=0,
+                                  highlightthickness=0, selectbackground="#0284c7", activestyle="none",
+                                  yscrollcommand=scrollbar.set)
         self.listbox.pack(side=tk.LEFT, expand=True, fill=tk.BOTH)
         scrollbar.config(command=self.listbox.yview)
         self.listbox.bind('<<ListboxSelect>>', self.on_listbox_select)
 
+    def set_status(self, text, kind="ok"):
+        color = {"ok": "#22c55e", "pause": "#facc15", "idle": "#94a3b8", "busy": "#facc15", "error": "#f87171"}.get(kind, "#e2e8f0")
+        self.lbl_status.config(text=text, fg=color)
+
+    def highlight_category(self, cat):
+        for c, (b, on_color, off_color) in self.cat_buttons.items():
+            active = (c == cat)
+            b.config(bg=on_color if active else off_color, activebackground=on_color if active else off_color,
+                     fg="white" if active else "#cbd5e1")
+
+    def video_mode_label(self):
+        if self.video_mode == "portrait_crop":
+            return f"LED {fmt_ratio_part(self.portrait_rw)}:{fmt_ratio_part(self.portrait_rh)}"
+        if self.video_mode == "crop":
+            return "MÀN: PIP"
+        return "MÀN: TRÀN"
+
+    def refresh_toggle_buttons(self):
+        self.btn_video_mode.config(text=self.video_mode_label())
+        _, _, size_text, size_color = SCALE_MODES[self.scale_mode]
+        self.btn_scale.config(text=size_text, bg=size_color, activebackground=size_color)
+        txt_bg = "#16a34a" if self.text_enabled else "#475569"
+        self.btn_text.config(text="CHỮ: BẬT" if self.text_enabled else "CHỮ: TẮT", bg=txt_bg, activebackground=txt_bg)
+        loop_bg = "#a855f7" if self.is_single_loop else "#2563eb"
+        self.btn_loop.config(text="LẶP: 1 BÀI" if self.is_single_loop else "LẶP: DS", bg=loop_bg, activebackground=loop_bg)
+
+    def reload_toggles_from_config(self):
+        """Đồng bộ lại nút với led_mapping.json khi cấu hình đổi từ trang web."""
+        if self._save_jobs:
+            return  # đang chờ lưu thay đổi từ chính màn hình này, chưa đọc đè
+        cfg = load_config()
+        mode = cfg.get('mode', 'full')
+        self.video_mode = mode if mode in ("full", "crop", "portrait_crop") else "full"
+        self.portrait_rw = safe_ratio_part(cfg.get('portrait_rw', self.portrait_rw), self.portrait_rw)
+        self.portrait_rh = safe_ratio_part(cfg.get('portrait_rh', self.portrait_rh), self.portrait_rh)
+        self.text_enabled = cfg.get('text_enabled', 'off') == 'on'
+        self.scale_mode = clamp(safe_int(cfg.get('scale_mode', self.scale_mode), self.scale_mode), 0, 2)
+        self.refresh_toggle_buttons()
+
+    def save_field_later(self, key, value, delay_ms=500):
+        """Lưu 1 field sau khi ngừng bấm một nhịp — bấm +/− liên tục chỉ ghi file (và USB) 1 lần."""
+        job = self._save_jobs.pop(key, None)
+        if job is not None:
+            try: self.root.after_cancel(job)
+            except tk.TclError: pass
+
+        def do_save():
+            self._save_jobs.pop(key, None)
+            try:
+                save_config_field(key, value)
+            except Exception as e:
+                logging.error(f"Loi luu {key}: {e}")
+        self._save_jobs[key] = self.root.after(delay_ms, do_save)
+
+    # ------------------------------------------------------------------ nút chế độ
     def toggle_scale(self):
         self.scale_mode = (self.scale_mode + 1) % 3
-        keepaspect, panscan, btn_text, btn_color = SCALE_MODES[self.scale_mode]
-        self.btn_scale.config(text=btn_text, bg=btn_color)
+        keepaspect, panscan, _, _ = SCALE_MODES[self.scale_mode]
         if self.player.process is not None:
             self.player.send_cmd(["set_property", "keepaspect", keepaspect])
             self.player.send_cmd(["set_property", "panscan", panscan])
-        # FIX: lưu lại vào led_mapping.json (+ USB nếu có) để không phải chỉnh lại tay
-        # mỗi lần tắt/bật máy, và để trang web cũng thấy đúng lựa chọn hiện tại.
-        try:
-            save_config_field("scale_mode", self.scale_mode)
-        except Exception as e:
-            logging.error(f"Loi luu scale_mode: {e}")
+        self.refresh_toggle_buttons()
+        self.save_field_later("scale_mode", self.scale_mode, delay_ms=0)
+
+    def toggle_text(self):
+        self.text_enabled = not self.text_enabled
+        self.refresh_toggle_buttons()
+        self.save_field_later("text_enabled", "on" if self.text_enabled else "off", delay_ms=0)
 
     def toggle_loop_mode(self):
         self.is_single_loop = not self.is_single_loop
-        self.btn_loop.config(text="LẶP: 1 B" if self.is_single_loop else "LẶP: DS", bg="#a855f7" if self.is_single_loop else "#2563eb")
+        self.refresh_toggle_buttons()
         self.player.set_loop_mode(self.is_single_loop)
 
+    def set_video_mode(self, mode):
+        self.video_mode = mode
+        self.refresh_toggle_buttons()
+        self.save_field_later("mode", mode, delay_ms=0)
+
+    def change_portrait_ratio(self, rw=None, rh=None, d_rw=0.0, d_rh=0.0):
+        if rw is not None: self.portrait_rw = float(rw)
+        if rh is not None: self.portrait_rh = float(rh)
+        self.portrait_rw = round(clamp(self.portrait_rw + d_rw, 0.5, 100), 1)
+        self.portrait_rh = round(clamp(self.portrait_rh + d_rh, 0.5, 100), 1)
+        self.refresh_toggle_buttons()
+        self.save_field_later("portrait_rw", self.portrait_rw)
+        self.save_field_later("portrait_rh", self.portrait_rh)
+
+    def open_mode_panel(self):
+        pop = tk.Toplevel(self.root)
+        pop.geometry("480x320+0+0")
+        pop.configure(bg=HMI_BG)
+        pop.config(cursor="none")
+        pop.transient(self.root)
+        pop.grab_set()
+
+        head = tk.Frame(pop, bg=HMI_PANEL, height=36)
+        head.pack(fill=tk.X)
+        head.pack_propagate(False)
+        tk.Label(head, text="CHẾ ĐỘ HIỂN THỊ RA LED", font=(HMI_FONT, 12, "bold"), bg=HMI_PANEL, fg="#38bdf8").pack(side=tk.LEFT, padx=8)
+        self._btn(head, "XONG ✓", "#16a34a", pop.destroy, size=11, padx=14).pack(side=tk.RIGHT, fill=tk.Y)
+
+        mode_buttons = {}
+        rows = tk.Frame(pop, bg=HMI_BG)
+        rows.pack(fill=tk.X, padx=6, pady=4)
+
+        def paint():
+            for m, b in mode_buttons.items():
+                on = (m == self.video_mode)
+                b.config(bg="#0d9488" if on else "#1f2937", activebackground="#0d9488" if on else "#1f2937",
+                         fg="white" if on else "#94a3b8")
+            ratio_labels["rw"].config(text=fmt_ratio_part(self.portrait_rw))
+            ratio_labels["rh"].config(text=fmt_ratio_part(self.portrait_rh))
+            state = tk.NORMAL if self.video_mode == "portrait_crop" else tk.DISABLED
+            for w in ratio_widgets: w.config(state=state)
+
+        def pick(m):
+            self.set_video_mode(m)
+            paint()
+
+        for m, name, hint in HMI_VIDEO_MODES:
+            b = self._btn(rows, f"{name}\n{hint}", "#1f2937", lambda mm=m: pick(mm), size=10, justify=tk.LEFT, anchor="w", padx=10)
+            b.config(font=(HMI_FONT, 10, "bold"))
+            b.pack(fill=tk.X, pady=2, ipady=2)
+            mode_buttons[m] = b
+
+        # Tỉ lệ màn dọc: −/+ từng vế, khỏi gõ phím số
+        ratio = tk.Frame(pop, bg=HMI_BG)
+        ratio.pack(fill=tk.X, padx=6, pady=(4, 2))
+        tk.Label(ratio, text="Tỉ lệ\nR : C", font=(HMI_FONT, 9, "bold"), bg=HMI_BG, fg="#94a3b8", justify=tk.LEFT).pack(side=tk.LEFT, padx=(2, 4))
+
+        def step(d_rw=0.0, d_rh=0.0, rw=None, rh=None):
+            self.change_portrait_ratio(rw=rw, rh=rh, d_rw=d_rw, d_rh=d_rh)
+            paint()
+
+        ratio_widgets = []
+        ratio_labels = {}
+
+        def add_part(key, d_key):
+            # [−] số [+] cho từng vế, bấm −/+ ngay cạnh con số nó đổi
+            b = self._btn(ratio, "−", "#0284c7", lambda: step(**{d_key: -0.5}), size=16, width=2)
+            b.pack(side=tk.LEFT, padx=2, fill=tk.Y); ratio_widgets.append(b)
+            lbl = tk.Label(ratio, font=(HMI_FONT, 17, "bold"), bg=HMI_BG, fg="white", width=3)
+            lbl.pack(side=tk.LEFT)
+            ratio_labels[key] = lbl
+            b = self._btn(ratio, "+", "#0284c7", lambda: step(**{d_key: 0.5}), size=16, width=2)
+            b.pack(side=tk.LEFT, padx=2, fill=tk.Y); ratio_widgets.append(b)
+
+        add_part("rw", "d_rw")
+        tk.Label(ratio, text=":", font=(HMI_FONT, 17, "bold"), bg=HMI_BG, fg="#94a3b8").pack(side=tk.LEFT, padx=2)
+        add_part("rh", "d_rh")
+
+        presets = tk.Frame(pop, bg=HMI_BG)
+        presets.pack(fill=tk.X, padx=6, pady=(2, 4))
+        for rw, rh in PORTRAIT_PRESETS:
+            b = self._btn(presets, f"{rw}:{rh}" if (rw, rh) == (9, 16) else f"{rw}×{rh}", "#334155", lambda a=rw, c=rh: step(rw=a, rh=c), size=11)
+            b.pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2, ipady=4); ratio_widgets.append(b)
+        paint()
+
+    # ------------------------------------------------------------------ phát / USB
     def reload_usb(self):
-        self.lbl_status.config(text="ĐANG QUÉT USB...", fg="#eab308")
+        self.set_status("ĐANG QUÉT USB...", "busy")
         self.root.update()
         sync_usb_config()
+        self.reload_toggles_from_config()
         self.current_usb_path = find_usb_path(force_remount=True)  # bấm nút = quét thật sự, remount lại
         if self.current_usb_path:
-            self.lbl_status.config(text="NẠP USB THÀNH CÔNG!", fg="#00ff00")
-            self.play_category(self.current_folder)
+            self.set_status("NẠP USB THÀNH CÔNG!", "ok")
+            self.play_category(self.current_folder or "AnhCuoi")
         else:
-            self.lbl_status.config(text="LỖI: KHÔNG TÌM THẤY USB!", fg="red")
+            self.set_status("LỖI: KHÔNG TÌM THẤY USB!", "error")
             self.player.show_background()
 
     def on_scale_release(self, event):
@@ -2184,6 +2471,85 @@ class HMIApp:
         if self.is_paused: self.toggle_pause()
         self.player.play_specific_index(sel[0])
 
+    def auto_start(self):
+        sync_usb_config()
+        self.reload_toggles_from_config()
+        self.current_usb_path = find_usb_path(force_remount=True)  # lúc khởi động, video chưa phát -> remount an toàn
+        if self.current_usb_path:
+            self.play_category("AnhCuoi")
+        else:
+            self.set_status("CHƯA CÓ USB — CẮM USB RỒI BẤM 'USB'", "error")
+
+    def play_category(self, cat):
+        if not self.current_usb_path: self.current_usb_path = find_usb_path()
+        name = next((t for t, _, _, c in HMI_CATEGORIES if c == cat), cat)
+        media_files = get_media_files_from_folder(self.current_usb_path, cat, include_images=True)
+        if not media_files:
+            self.set_status(f"MỤC '{name}' TRỐNG / KHÔNG CÓ USB", "error")
+            self.listbox.delete(0, tk.END)
+            self.highlight_category(None)
+            self.player.show_background()
+            return
+        self.current_folder = cat
+        self.current_videos_list = media_files
+        self.is_paused = False
+        self.update_pause_button()
+        self.listbox.delete(0, tk.END)
+        for v in media_files: self.listbox.insert(tk.END, os.path.basename(v))
+        self.listbox.selection_set(0)
+        self.player.play(media_files, single_loop=self.is_single_loop, scale_mode=self.scale_mode)
+        self.highlight_category(cat)
+        self.set_status(f"▶ ĐANG PHÁT: {name}  ({len(media_files)} file)", "ok")
+
+    def _select_index(self, idx):
+        self.listbox.selection_clear(0, tk.END)
+        self.listbox.selection_set(idx)
+        self.listbox.see(idx)
+
+    def prev_track(self):
+        if not self.current_videos_list: return
+        sel = self.listbox.curselection()
+        new_idx = ((sel[0] if sel else 0) - 1) % len(self.current_videos_list)
+        self._select_index(new_idx)
+        self.player.play_specific_index(new_idx)
+
+    def next_track(self):
+        if not self.current_videos_list: return
+        sel = self.listbox.curselection()
+        new_idx = ((sel[0] if sel else -1) + 1) % len(self.current_videos_list)
+        self._select_index(new_idx)
+        self.player.play_specific_index(new_idx)
+
+    def stop(self):
+        self.player.stop(); self.listbox.delete(0, tk.END)
+        self.current_videos_list = []
+        self.is_paused = False
+        self.update_pause_button()
+        self.highlight_category(None)
+        self.set_status("■ ĐÃ DỪNG — ĐANG HIỆN ẢNH NỀN", "idle")
+        self.lbl_now_playing.config(text="Không phát")
+        self.lbl_time.config(text="00:00 / 00:00")
+        self.scale_progress.config(to=1)
+        self.progress_var.set(0)
+
+    def update_pause_button(self):
+        if self.is_paused:
+            self.btn_pause.config(text="▶ PLAY", bg="#22c55e", activebackground="#22c55e", fg="white", activeforeground="white")
+        else:
+            self.btn_pause.config(text="❚❚ PAUSE", bg="#eab308", activebackground="#eab308", fg="black", activeforeground="black")
+
+    def toggle_pause(self):
+        if not self.current_videos_list: return  # đang ở ảnh nền: pause không có ý nghĩa
+        self.is_paused = not self.is_paused
+        self.player.send_cmd(["set_property", "pause", self.is_paused])
+        self.update_pause_button()
+        if self.is_paused:
+            self.set_status("❚❚ TẠM DỪNG", "pause")
+        else:
+            name = next((t for t, _, _, c in HMI_CATEGORIES if c == self.current_folder), self.current_folder or "")
+            self.set_status(f"▶ ĐANG PHÁT: {name}", "ok")
+
+    # ------------------------------------------------------------------ cài đặt
     def enable_wifi_hotspot(self):
         ok, msg = activate_wifi_ap()
         if ok:
@@ -2235,145 +2601,111 @@ class HMIApp:
 
         threading.Thread(target=measure, daemon=True).start()
 
+    def confirm_power(self, parent, action):
+        # FIX: trước đây Reboot/Shutdown chạy ngay khi chạm — lỡ tay giữa show là tắt luôn màn LED.
+        label = "KHỞI ĐỘNG LẠI" if action == "reboot" else "TẮT MÁY"
+        if messagebox.askyesno("Xác nhận", f"{label} máy phát?\nMàn LED sẽ mất hình.", parent=parent):
+            os.system(action)
+
     def open_settings(self):
         pop = tk.Toplevel(self.root)
-        pop.geometry("400x320+40+0")
+        pop.geometry("480x320+0+0")
         pop.title("Settings")
-        pop.configure(bg="#1e293b")
+        pop.configure(bg=HMI_PANEL)
+        pop.config(cursor="none")
         pop.transient(self.root)
         pop.grab_set()
-        
-        tk.Label(pop, text="HaiTuEvent.com", font=("Arial", 9, "bold"), bg="#1e293b", fg="#94a3b8").pack(anchor="ne", padx=10, pady=3)
-        tk.Label(pop, text="⚙️ CÀI ĐẶT HỆ THỐNG", font=("Arial", 13, "bold"), bg="#1e293b", fg="#38bdf8").pack(pady=3)
+
+        head = tk.Frame(pop, bg="#0f172a", height=36)
+        head.pack(fill=tk.X)
+        head.pack_propagate(False)
+        tk.Label(head, text="⚙ CÀI ĐẶT HỆ THỐNG", font=(HMI_FONT, 12, "bold"), bg="#0f172a", fg="#38bdf8").pack(side=tk.LEFT, padx=8)
+        self._btn(head, "ĐÓNG ✕", "#ef4444", pop.destroy, size=11, padx=14).pack(side=tk.RIGHT, fill=tk.Y)
 
         net = get_network_info()
         wifi_mode = get_wifi_mode()
         wifi_status_text = {"ap": "Đang phát Wi-Fi dự phòng (AP)", "client": "Đang kết nối mạng bình thường"}.get(wifi_mode, "Không xác định")
-        wifi_status_color = {"ap": "#10b981", "client": "#00ff00"}.get(wifi_mode, "#94a3b8")
+        wifi_status_color = {"ap": "#10b981", "client": "#22c55e"}.get(wifi_mode, "#94a3b8")
 
         frame_net = tk.Frame(pop, bg="#0f172a")
-        frame_net.pack(fill=tk.X, padx=15, pady=(0, 5))
+        frame_net.pack(fill=tk.X, padx=8, pady=(6, 4))
         frame_ip = tk.Frame(frame_net, bg="#0f172a")
         frame_ip.pack(fill=tk.X, padx=8, pady=(4, 0))
-        tk.Label(frame_ip, text=f"IP: {net['ip']}", font=("Arial", 9, "bold"), bg="#0f172a", fg="#00ff00", anchor="w", justify="left").pack(side=tk.LEFT)
-        performance_result = tk.Label(frame_ip, text="", font=("Arial", 7, "bold"), bg="#0f172a", fg="#cbd5e1")
+        tk.Label(frame_ip, text=f"IP: {net['ip']}", font=(HMI_FONT, 12, "bold"), bg="#0f172a", fg="#22c55e").pack(side=tk.LEFT)
+        performance_result = tk.Label(frame_ip, text="", font=(HMI_FONT, 8, "bold"), bg="#0f172a", fg="#cbd5e1")
         performance_result.pack(side=tk.LEFT, padx=5)
-        performance_button = tk.Button(
-            frame_ip, text="FPS/CPU", font=("Arial", 7, "bold"),
-            bg="#2563eb", fg="white", bd=0, padx=6, pady=4,
-            command=lambda: self.show_performance(pop, performance_button, performance_result),
-        )
-        performance_button.pack(side=tk.RIGHT)
-        tk.Label(frame_net, text=f"Máy: {net['hostname']}  •  Wi-Fi: {net['ssid'] or 'Không dùng'}", font=("Arial", 8), bg="#0f172a", fg="#94a3b8", anchor="w", justify="left").pack(fill=tk.X, padx=8)
-        tk.Label(frame_net, text=f"Trạng thái: {wifi_status_text}", font=("Arial", 8, "bold"), bg="#0f172a", fg=wifi_status_color, anchor="w", justify="left").pack(fill=tk.X, padx=8, pady=(0, 4))
+        performance_button = self._btn(frame_ip, "FPS/CPU", "#2563eb", lambda: self.show_performance(pop, performance_button, performance_result), size=9, padx=8)
+        performance_button.pack(side=tk.RIGHT, ipady=2)
+        tk.Label(frame_net, text=f"Máy: {net['hostname']}  •  Wi-Fi: {net['ssid'] or 'Không dùng'}", font=(HMI_FONT, 9), bg="#0f172a", fg="#94a3b8", anchor="w").pack(fill=tk.X, padx=8)
+        tk.Label(frame_net, text=f"Trạng thái: {wifi_status_text}", font=(HMI_FONT, 9, "bold"), bg="#0f172a", fg=wifi_status_color, anchor="w").pack(fill=tk.X, padx=8, pady=(0, 4))
 
         current_vol = get_volume()
         if current_vol is None: current_vol = 100
         frame_vol = tk.Frame(pop, bg="#0f172a")
-        frame_vol.pack(fill=tk.X, padx=15, pady=(0, 5))
-        vol_label = tk.Label(frame_vol, text=f"🔊 Âm lượng: {current_vol}%", font=("Arial", 11, "bold"), bg="#0f172a", fg="#00ff00")
-        vol_label.pack(pady=(5, 3))
-        vol_btn_row = tk.Frame(frame_vol, bg="#0f172a")
-        vol_btn_row.pack(fill=tk.X, padx=8, pady=(0, 5))
+        frame_vol.pack(fill=tk.X, padx=8, pady=(0, 4))
+        vol_label = tk.Label(frame_vol, text=f"🔊 Âm lượng: {current_vol}%", font=(HMI_FONT, 12, "bold"), bg="#0f172a", fg="#22c55e")
+        vol_label.pack(pady=(4, 2))
+        vol_btn_row = tk.Frame(frame_vol, bg="#0f172a", height=40)
+        vol_btn_row.pack(fill=tk.X, padx=8, pady=(0, 6))
+        vol_btn_row.pack_propagate(False)
         for delta, label in [(-10, "−10"), (-5, "−5"), (5, "+5"), (10, "+10")]:
-            tk.Button(vol_btn_row, text=label, font=("Arial", 9, "bold"), bg="#475569", fg="white",
-                      command=lambda d=delta: self.adjust_volume(d, vol_label)).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=2)
+            self._btn(vol_btn_row, label, "#475569", lambda d=delta: self.adjust_volume(d, vol_label), size=12).pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
 
-        tk.Button(pop, text="📡 Bật Trạm Phát Wi-Fi", font=("Arial", 10, "bold"), bg="#10b981", fg="white", pady=4, command=self.enable_wifi_hotspot).pack(fill=tk.X, padx=30, pady=3)
-        tk.Button(pop, text="🔄 Cập nhật OTA", font=("Arial", 10, "bold"), bg="#8b5cf6", fg="white", pady=4, command=lambda: messagebox.showinfo("OTA", "Tính năng cập nhật OTA chưa được triển khai.")).pack(fill=tk.X, padx=30, pady=3)
-        
-        frame_power = tk.Frame(pop, bg="#1e293b")
-        frame_power.pack(fill=tk.X, padx=30, pady=3)
-        tk.Button(frame_power, text="Reboot", bg="#eab308", font=("Arial", 10, "bold"), pady=4, command=lambda: os.system("reboot")).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=5)
-        tk.Button(frame_power, text="Shutdown", bg="#ef4444", fg="white", font=("Arial", 10, "bold"), pady=4, command=lambda: os.system("poweroff")).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=5)
-        
-        tk.Button(pop, text="X", bg="#ef4444", fg="white", font=("Arial", 10, "bold"), bd=0, command=pop.destroy).place(x=0, y=0, width=40, height=30)
+        frame_sys = tk.Frame(pop, bg=HMI_PANEL, height=44)
+        frame_sys.pack(fill=tk.X, padx=8, pady=3)
+        frame_sys.pack_propagate(False)
+        self._btn(frame_sys, "📡 Wi-Fi dự phòng", "#10b981", self.enable_wifi_hotspot, size=10).pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
+        self._btn(frame_sys, "Reboot", "#ca8a04", lambda: self.confirm_power(pop, "reboot"), size=10).pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
+        self._btn(frame_sys, "Shutdown", "#b91c1c", lambda: self.confirm_power(pop, "poweroff"), size=10).pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
+        tk.Label(pop, text=f"HaiTuEvent.com  •  v{APP_VERSION}", font=(HMI_FONT, 8), bg=HMI_PANEL, fg="#64748b").pack(side=tk.BOTTOM, pady=3)
 
-    def auto_start(self):
-        sync_usb_config()
-        self.current_usb_path = find_usb_path(force_remount=True)  # lúc khởi động, video chưa phát -> remount an toàn
-        if self.current_usb_path: self.play_category("AnhCuoi")
-
-    def play_category(self, cat):
-        if not self.current_usb_path: self.current_usb_path = find_usb_path()
-        media_files = get_media_files_from_folder(self.current_usb_path, cat, include_images=True)
-        if not media_files:
-            self.lbl_status.config(text=f"LỖI: KHÔNG CÓ TỆP PHÁT ĐƯỢC TRONG MỤC '{cat}'", fg="red")
-            self.listbox.delete(0, tk.END)
-            self.player.show_background()
-            return
-        self.current_folder = cat
-        self.current_videos_list = media_files
-        self.is_paused = False
-        self.btn_pause.config(text="PAUSE", bg="#eab308", fg="black")
-        self.listbox.delete(0, tk.END)
-        for v in media_files: self.listbox.insert(tk.END, os.path.basename(v))
-        self.listbox.selection_set(0)
-        self.player.play(media_files, single_loop=self.is_single_loop, scale_mode=self.scale_mode)
-        self.lbl_status.config(text=f"ĐANG PHÁT: {cat}", fg="#00ff00")
-
-    def prev_track(self):
-        if not self.current_videos_list: return
-        sel = self.listbox.curselection()
-        new_idx = ((sel[0] if sel else 0) - 1) % len(self.current_videos_list)
-        self.listbox.selection_clear(0, tk.END); self.listbox.selection_set(new_idx)
-        self.player.play_specific_index(new_idx)
-
-    def next_track(self):
-        if not self.current_videos_list: return
-        sel = self.listbox.curselection()
-        new_idx = ((sel[0] if sel else -1) + 1) % len(self.current_videos_list)
-        self.listbox.selection_clear(0, tk.END); self.listbox.selection_set(new_idx)
-        self.player.play_specific_index(new_idx)
-
-    def stop(self):
-        self.player.stop(); self.listbox.delete(0, tk.END)
-        self.lbl_status.config(text="ĐÃ DỪNG PHÁT VIDEO", fg="#94a3b8")
-        self.lbl_now_playing.config(text="Đang phát: Không có")
-        self.scale_progress.config(to=1)
-        self.progress_var.set(0)
-
-    def toggle_pause(self):
-        self.is_paused = not self.is_paused
-        self.player.send_cmd(["set_property", "pause", self.is_paused])
-        self.btn_pause.config(text="PLAY" if self.is_paused else "PAUSE", bg="#22c55e" if self.is_paused else "#eab308", fg="white" if self.is_paused else "black")
-
+    # ------------------------------------------------------------------ cập nhật định kỳ
     def format_time(self, seconds):
         if seconds is None: return "00:00"
         try:
             m, s = divmod(int(float(seconds)), 60)
             h, m = divmod(m, 60)
             return f"{h:02d}:{m:02d}:{s:02d}" if h > 0 else f"{m:02d}:{s:02d}"
-        except: return "00:00"
+        except (TypeError, ValueError): return "00:00"
 
     def update_info_loop(self):
-        self.player.maintain()
-        if self.player.process is not None and not self.is_paused:
-            pos = self.player.send_cmd(["get_property", "time-pos"])
-            dur = self.player.send_cmd(["get_property", "duration"])
-            media_title = self.player.send_cmd(["get_property", "media-title"])
-            playlist_pos = self.player.send_cmd(["get_property", "playlist-pos"])
+        self._tick += 1
+        try:
+            self.player.maintain()
+            if self._tick % 4 == 0:
+                self.reload_toggles_from_config()  # thấy ngay thay đổi từ trang web (~2 giây)
+            if self.player.process is not None and self.current_videos_list:
+                pos = self.player.send_cmd(["get_property", "time-pos"])
+                dur = self.player.send_cmd(["get_property", "duration"])
+                media_title = self.player.send_cmd(["get_property", "media-title"])
+                playlist_pos = self.player.send_cmd(["get_property", "playlist-pos"])
+                paused = self.player.send_cmd(["get_property", "pause"])
+                if isinstance(paused, bool) and paused != self.is_paused:
+                    self.is_paused = paused  # đồng bộ khi bị pause/play từ nơi khác
+                    self.update_pause_button()
 
-            if pos is not None and dur is not None:
-                try:
-                    pos_float, dur_float = float(pos), float(dur)
-                    if self.is_seeking:
-                        self.lbl_time.config(text=f"{self.format_time(self.progress_var.get())} / {self.format_time(dur_float)}")
-                    else:
-                        self.lbl_time.config(text=f"{self.format_time(pos_float)} / {self.format_time(dur_float)}")
-                        if self.scale_progress.cget("to") != dur_float: self.scale_progress.config(to=dur_float)
-                        self.progress_var.set(pos_float)
-                except ValueError: pass
-            if media_title: self.lbl_now_playing.config(text=f"Đang phát: {media_title}")
-            if playlist_pos is not None:
-                try:
-                    idx = int(playlist_pos)
+                if pos is not None and dur is not None:
+                    try:
+                        pos_float, dur_float = float(pos), float(dur)
+                        if self.is_seeking:
+                            self.lbl_time.config(text=f"{self.format_time(self.progress_var.get())} / {self.format_time(dur_float)}")
+                        else:
+                            self.lbl_time.config(text=f"{self.format_time(pos_float)} / {self.format_time(dur_float)}")
+                            if self.scale_progress.cget("to") != dur_float: self.scale_progress.config(to=max(1.0, dur_float))
+                            self.progress_var.set(pos_float)
+                    except (TypeError, ValueError): pass
+                if media_title:
+                    total = len(self.current_videos_list)
+                    idx_text = ""
+                    if isinstance(playlist_pos, int) and total:
+                        idx_text = f"{playlist_pos + 1}/{total}  "
+                    self.lbl_now_playing.config(text=f"{idx_text}{media_title}")
+                if isinstance(playlist_pos, int) and 0 <= playlist_pos < self.listbox.size():
                     sel = self.listbox.curselection()
-                    if not sel or sel[0] != idx:
-                        self.listbox.selection_clear(0, tk.END)
-                        self.listbox.selection_set(idx)
-                        self.listbox.see(idx)
-                except ValueError: pass
+                    if not sel or sel[0] != playlist_pos:
+                        self._select_index(playlist_pos)
+        except Exception:
+            logging.exception("Loi cap nhat HMI")
         self.root.after(500, self.update_info_loop)
 
 if __name__ == "__main__":

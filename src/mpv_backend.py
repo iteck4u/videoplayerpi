@@ -42,6 +42,7 @@ class MPVBackend:
             self.start_mpv()
 
     def _close_socket(self):
+        self._buf = b""
         if self._sock is not None:
             try: self._sock.close()
             except OSError: pass
@@ -66,22 +67,44 @@ class MPVBackend:
         except OSError:
             return None
 
-    def send_cmd(self, cmd_list):
+    def send_cmd(self, cmd_list, timeout=0.3):
+        # FIX BUG: trước đây đọc recv(4096) MỘT lần rồi lấy dòng đầu tiên có "data". Vì giữ 1 kết
+        # nối bền, mpv còn đẩy event (file-loaded, playback-restart...) vào cùng socket, và nếu 1
+        # lệnh trước bị timeout thì câu trả lời muộn của nó nằm lại trong buffer -> lệnh sau đọc
+        # nhầm câu trả lời của lệnh trước (vd "duration" nhận giá trị của "time-pos", "playlist-pos"
+        # nhận tên file...). Giờ mỗi lệnh gắn request_id riêng và chỉ nhận đúng dòng trả lời có
+        # request_id đó; event và trả lời cũ bị bỏ qua.
         with self._sock_lock:
             s = self._get_socket()
             if s is None:
                 return None
+            self._req_id = (getattr(self, "_req_id", 0) + 1) % 1000000
+            req_id = self._req_id
             try:
-                msg = json.dumps({"command": cmd_list}) + "\n"
+                msg = json.dumps({"command": cmd_list, "request_id": req_id}) + "\n"
                 s.sendall(msg.encode("utf-8"))
-                res = s.recv(4096)
-                if res:
-                    for line in res.decode("utf-8", errors="ignore").splitlines():
-                        if "data" in line:
-                            try: return json.loads(line).get("data")
-                            except json.JSONDecodeError: continue
+                deadline = time.monotonic() + timeout
+                buf = getattr(self, "_buf", b"")
+                while True:
+                    while b"\n" in buf:
+                        line, buf = buf.split(b"\n", 1)
+                        try:
+                            obj = json.loads(line.decode("utf-8", errors="ignore"))
+                        except ValueError:
+                            continue
+                        if isinstance(obj, dict) and obj.get("request_id") == req_id:
+                            self._buf = buf
+                            return obj.get("data") if obj.get("error") == "success" else None
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise socket.timeout()
+                    s.settimeout(remaining)
+                    chunk = s.recv(65536)
+                    if not chunk:
+                        raise OSError("mpv closed IPC socket")
+                    buf += chunk
             except OSError:
-                # Kết nối chết (mpv restart, socket lỗi...) -> đóng và để lần gọi sau tự mở lại mới.
+                # Kết nối chết hoặc quá giờ -> đóng hẳn để câu trả lời muộn không lẫn vào lệnh sau.
                 self._close_socket()
             return None
 

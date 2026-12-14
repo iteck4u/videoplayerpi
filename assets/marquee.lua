@@ -62,35 +62,135 @@ local function is_standby_background()
     return mp.get_property("path", "") == BACKGROUND_PATH
 end
 
+-- ---------------------------------------------------------------------------------------
+-- MAPPING VIDEO -> KHUNG HDMI 1920x1080
+--
+-- FIX BUG "màn dọc ra LED không full": bộ lọc ffmpeg `scale=W:H` khi kéo giãn KHÔNG đều tự
+-- gán lại tỉ lệ điểm ảnh (SAR) để giữ nguyên tỉ lệ hiển thị cũ. Ví dụ crop dọc 608x1080 rồi
+-- scale=1920:1080 -> frame 1920x1080 nhưng SAR = 608/1920, nên mpv (keepaspect=yes, chế độ
+-- SIZE: GỐC) vẫn vẽ nó thành khung dọc 9:16 ở giữa, hai bên đen -> processor nhận HDMI chỉ có
+-- 1/3 giữa có hình -> LED không full. Chế độ PIP (scale=W:H,pad) bị y hệt.
+-- Cách sửa: luôn kết thúc chuỗi lọc bằng `setsar=1` để frame ra đúng là 1920x1080 điểm vuông,
+-- lấp kín toàn bộ HDMI, mọi chế độ SIZE.
+--
+-- FIX: tỉ lệ màn dọc không còn cố định 9:16. Lấy theo portrait_rw:portrait_rh trong
+-- led_mapping.json (vd 2:3 cho màn LED 2m x 3m). Crop giữa nguồn đúng tỉ lệ đó rồi kéo giãn
+-- phủ kín 1920x1080; processor LED co lại theo màn thật nên hình về đúng tỉ lệ, không méo.
+--
+-- FIX: video quay dọc bằng điện thoại thường lưu ngang + cờ xoay (rotate=90). mpv xoay hình
+-- SAU bộ lọc của mình (vo=drm không tự xoay được), nên trước đây crop cắt nhầm dải giữa của
+-- frame ngang rồi mới xoay -> sai nội dung + lại thành khung dọc nhỏ. Giờ tự xoay trong bộ lọc
+-- (transpose) và tắt xoay tự động của mpv khi đang mapping.
+-- ---------------------------------------------------------------------------------------
+local OUT_W, OUT_H = 1920, 1080
+
+local function even(v)
+    v = math.floor(v + 0.5)
+    if v % 2 == 1 then v = v + 1 end
+    return math.max(2, v)
+end
+
+-- Tỉ lệ màn dọc người dùng nhập (rộng : cao). Mặc định 9:16 như bản cũ nếu chưa cấu hình.
+local function portrait_ratio(config)
+    local rw = tonumber(config.portrait_rw) or 9
+    local rh = tonumber(config.portrait_rh) or 16
+    if rw <= 0 or rh <= 0 then rw, rh = 9, 16 end
+    local r = rw / rh
+    -- Giới hạn để vùng crop luôn nằm gọn trong 1920x1080 và không mỏng quá mức vô lý.
+    return math.max(0.1, math.min(OUT_W / OUT_H, r))
+end
+
+-- Độ xoay của video (0/90/180/270) theo cờ trong file. Đọc từ decoder nếu đã có, nếu chưa
+-- (lúc on_preloaded) thì đọc từ track đang chọn.
+local function video_rotation()
+    local rot = mp.get_property_number("video-dec-params/rotate")
+    if rot == nil then rot = mp.get_property_number("current-tracks/video/demux-rotation") end
+    rot = math.floor(tonumber(rot) or 0) % 360
+    if rot ~= 90 and rot ~= 180 and rot ~= 270 then rot = 0 end
+    return rot
+end
+
+-- Tiền xử lý chung: xoay theo cờ file + đưa về điểm ảnh vuông (nguồn anamorphic).
+local function pre_filters(rot)
+    local parts = {}
+    if rot == 90 then table.insert(parts, "transpose=clock")
+    elseif rot == 270 then table.insert(parts, "transpose=cclock")
+    elseif rot == 180 then table.insert(parts, "hflip,vflip") end
+    local par = mp.get_property_number("video-dec-params/par")
+    if par ~= nil and math.abs(par - 1) > 0.01 then
+        -- Chỉ thêm khi nguồn thật sự không vuông, tránh tốn CPU Pi cho bước scale thừa.
+        -- (Khi đã transpose 90/270 thì bước này phải đổi trục; nguồn xoay + anamorphic cực hiếm, bỏ qua.)
+        if rot == 0 or rot == 180 then
+            table.insert(parts, "scale=trunc(iw*sar/2)*2:ih,setsar=1")
+        end
+    end
+    return parts
+end
+
+-- Đưa nguồn vào khung w x h theo chế độ SIZE: 0 GỐC = vừa khung (viền đen), 1 TRÀN = kéo
+-- giãn, 2 ZOOM = cắt viền để lấp đầy.
+local function fit_into(w, h, scale_mode)
+    if scale_mode == 1 then
+        return string.format("scale=%d:%d", w, h)
+    elseif scale_mode == 2 then
+        return string.format("scale=%d:%d:force_original_aspect_ratio=increase:force_divisible_by=2,crop=%d:%d", w, h, w, h)
+    end
+    return string.format("scale=%d:%d:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=%d:%d:(ow-iw)/2:(oh-ih)/2:black", w, h, w, h)
+end
+
+local function build_mapping_filter(mode, config, rot, scale_mode)
+    local parts = pre_filters(rot)
+    if mode == "crop" then
+        local w = math.max(2, math.min(OUT_W, math.floor(tonumber(config.w) or OUT_W)))
+        local h = math.max(2, math.min(OUT_H, math.floor(tonumber(config.h) or OUT_H)))
+        local x = math.max(0, math.min(OUT_W - w, math.floor(tonumber(config.x) or 0)))
+        local y = math.max(0, math.min(OUT_H - h, math.floor(tonumber(config.y) or 0)))
+        table.insert(parts, fit_into(w, h, scale_mode))
+        table.insert(parts, string.format("pad=%d:%d:%d:%d:black", OUT_W, OUT_H, x, y))
+    else -- portrait_crop
+        local r = portrait_ratio(config)
+        local cw, ch = even(OUT_H * r), OUT_H
+        if cw > OUT_W then cw, ch = OUT_W, even(OUT_W / r) end
+        -- Màn dọc luôn crop giữa để phủ kín (đúng tên chế độ), rồi kéo giãn ra full 1920x1080.
+        table.insert(parts, string.format("scale=%d:%d:force_original_aspect_ratio=increase:force_divisible_by=2,crop=%d:%d", cw, ch, cw, ch))
+        table.insert(parts, string.format("scale=%d:%d", OUT_W, OUT_H))
+    end
+    table.insert(parts, "setsar=1")
+    return table.concat(parts, ",")
+end
+
+local applied_rotate_opt = nil
+local function set_auto_rotate(enabled)
+    local want = enabled and "0" or "no"
+    if applied_rotate_opt == want then return end
+    local ok, err = pcall(mp.set_property, "video-rotate", want)
+    if ok then applied_rotate_opt = want
+    else mp.msg.error("Mapping: khong dat duoc video-rotate=" .. want .. ": " .. tostring(err)) end
+end
+
 local function apply_video_mapping(config, force)
     local mode = config.mode
     if mode ~= "crop" and mode ~= "portrait_crop" then mode = "full" end
-
-    local w = math.max(1, math.min(1920, math.floor(tonumber(config.w) or 1920)))
-    local h = math.max(1, math.min(1080, math.floor(tonumber(config.h) or 1080)))
-    local x = math.max(0, math.min(1920 - w, math.floor(tonumber(config.x) or 0)))
-    local y = math.max(0, math.min(1080 - h, math.floor(tonumber(config.y) or 0)))
     local standby = is_standby_background()
-    local key = table.concat({mode, w, h, x, y, standby and "standby" or "media"}, ":")
+    local scale_mode = tonumber(config.scale_mode) or 0
+    local rot = (standby or mode == "full") and 0 or video_rotation()
+    local vf_filter = (standby or mode == "full") and "" or build_mapping_filter(mode, config, rot, scale_mode)
+    local key = mode .. "|" .. vf_filter .. "|" .. (standby and "standby" or "media")
     if not force and key == applied_mapping_key then return true end
 
     local ok, result, command_error
-    if standby or mode == "full" then
+    if vf_filter == "" then
+        set_auto_rotate(true)
         ok, result, command_error = pcall(mp.commandv, "change-list", "vf", "clr", "")
     else
-        local vf_filter
-        if mode == "crop" then
-            vf_filter = string.format("scale=%d:%d,pad=1920:1080:%d:%d:black", w, h, x, y)
-        else
-            vf_filter = "scale=608:1080:force_original_aspect_ratio=increase,crop=608:1080:(iw-608)/2:(ih-1080)/2,scale=1920:1080"
-        end
+        set_auto_rotate(false)  -- đã tự xoay trong bộ lọc, không để mpv xoay thêm lần nữa
         ok, result, command_error = pcall(mp.commandv, "vf", "set", "lavfi=[" .. vf_filter .. "]")
     end
 
     if not ok or result == false or command_error ~= nil then
         local err = tostring(not ok and result or command_error or "MPV rejected the video filter")
         if last_mapping_error ~= key .. ":" .. err then
-            mp.msg.error("Mapping: ap dung filter that bai (" .. mode .. "): " .. err)
+            mp.msg.error("Mapping: ap dung filter that bai (" .. mode .. "): " .. err .. " | " .. vf_filter)
             last_mapping_error = key .. ":" .. err
         end
         return false
@@ -98,7 +198,7 @@ local function apply_video_mapping(config, force)
 
     applied_mapping_key = key
     last_mapping_error = nil
-    mp.msg.info("Mapping: da ap dung " .. mode .. (standby and " (standby)" or ""))
+    mp.msg.info("Mapping: da ap dung " .. mode .. (standby and " (standby)" or "") .. " vf=" .. vf_filter)
     return true
 end
 
@@ -607,12 +707,22 @@ end
 
 mp.add_periodic_timer(0.5, check_file)   -- FIX: 0.5s thay vì 1s -> chữ VJ cập nhật nhạy hơn khi vận hành show
 mp.add_periodic_timer(0.016, draw_marquee)
-mp.register_event("file-loaded", function()
-    last_osd_text = nil
+-- FIX: trước đây bộ lọc mapping chỉ được đặt 0.1s SAU khi file đã chạy -> vài khung hình
+-- đầu mỗi clip ra sai khung (chớp hình full/nhỏ) rồi chuỗi lọc bị dựng lại giữa chừng.
+-- Giờ đặt bộ lọc ở hook on_preloaded, TRƯỚC khi giải mã khung đầu tiên.
+mp.add_hook("on_preloaded", 50, function()
     applied_mapping_key = nil
     applied_scale_mode = nil
-    mp.add_timeout(0.1, function()
-        apply_video_mapping(data, true)
-        apply_scale_mode(data.scale_mode, true)
-    end)
+    apply_video_mapping(data, true)
+    apply_scale_mode(data.scale_mode, true)
+end)
+mp.register_event("file-loaded", function()
+    last_osd_text = nil
+    -- Không ép dựng lại (force=false): chỉ áp lại nếu cấu hình/độ xoay thực sự khác.
+    apply_video_mapping(data, false)
+    apply_scale_mode(data.scale_mode, false)
+end)
+-- Khi decoder báo độ xoay thật (có thể khác cờ đọc lúc on_preloaded) thì chỉnh lại bộ lọc.
+mp.observe_property("video-dec-params/rotate", "number", function()
+    apply_video_mapping(data, false)
 end)
