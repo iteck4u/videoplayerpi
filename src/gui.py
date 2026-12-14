@@ -347,6 +347,114 @@ def save_config_fields(updates, recompose=False):
         pass
     return cfg
 
+# ------------------------------------------------------------------ căn chỉnh cảm ứng
+# Màn 3.5" (tft35a, chip ADS7846) đi qua X bằng driver evdev. Căn bằng thuộc tính chuẩn của X
+# "Coordinate Transformation Matrix" (evdev lẫn libinput đều có), đặt qua lệnh xinput.
+# Ma trận được lưu trong cấu hình (key "touch_cal") nên đi kèm file haituevent_config.json trên
+# USB: phân vùng hệ thống bị khoá chỉ đọc vẫn không mất, mỗi lần khởi động app tự áp lại.
+TOUCH_PROP = "Coordinate Transformation Matrix"
+TOUCH_IDENTITY = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+TOUCH_NAME_RE = re.compile(r"ads7846|xpt2046|touch|stmpe|ft5x|goodix|ili2|tsc2007", re.I)
+
+def _xinput(args, timeout=3):
+    try:
+        r = subprocess.run(["xinput"] + args, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout
+    except (OSError, subprocess.SubprocessError):
+        return None, ""  # máy chưa có lệnh xinput
+
+def find_touch_device(preferred=None):
+    """Tên thiết bị cảm ứng trong X, None nếu không thấy (hoặc không có lệnh xinput)."""
+    code, out = _xinput(["list", "--name-only"])
+    if code != 0:
+        return None
+    names = [n.strip() for n in out.splitlines() if n.strip()]
+    if preferred and preferred in names:
+        return preferred
+    for n in names:
+        if TOUCH_NAME_RE.search(n) and "xtest" not in n.lower():
+            return n
+    return None
+
+def get_touch_matrix(dev):
+    code, out = _xinput(["list-props", dev])
+    if code != 0:
+        return None
+    for line in out.splitlines():
+        if TOUCH_PROP in line and ":" in line:
+            try:
+                vals = [float(v) for v in line.split(":", 1)[1].split(",")]
+            except ValueError:
+                return None
+            return vals if len(vals) == 9 else None
+    return None
+
+def set_touch_matrix(dev, m):
+    code, _ = _xinput(["set-prop", dev, TOUCH_PROP] + [f"{float(v):.6f}" for v in m])
+    return code == 0
+
+def valid_touch_matrix(m):
+    try:
+        m = [float(v) for v in m]
+    except (TypeError, ValueError):
+        return False
+    if len(m) != 9 or any(math.isnan(v) or math.isinf(v) for v in m):
+        return False
+    if m[6:] != [0.0, 0.0, 1.0]:
+        return False
+    # Ma trận hợp lý chỉ co giãn/xê dịch/xoay nhẹ quanh màn; số quá lớn = căn hỏng.
+    det = m[0] * m[4] - m[1] * m[3]
+    return abs(det) > 0.2 and all(abs(v) <= 3.0 for v in m[:6])
+
+def _solve3(a, b):
+    """Giải hệ 3x3 a·x = b (khử Gauss có chọn trụ). None nếu suy biến."""
+    a = [row[:] + [b[i]] for i, row in enumerate(a)]
+    for col in range(3):
+        piv = max(range(col, 3), key=lambda r: abs(a[r][col]))
+        if abs(a[piv][col]) < 1e-12:
+            return None
+        a[col], a[piv] = a[piv], a[col]
+        for r in range(3):
+            if r != col:
+                f = a[r][col] / a[col][col]
+                a[r] = [x - f * y for x, y in zip(a[r], a[col])]
+    return [a[i][3] / a[i][i] for i in range(3)]
+
+def fit_touch_matrix(raw, target):
+    """Tìm ma trận biến đổi (toạ độ chuẩn hoá 0..1) đưa điểm chạm `raw` về đúng `target`
+    theo bình phương nhỏ nhất. Trả (ma trận 9 số, sai số lớn nhất) hoặc (None, None)."""
+    if len(raw) < 3 or len(raw) != len(target):
+        return None, None
+    ata = [[0.0] * 3 for _ in range(3)]
+    atx = [0.0] * 3
+    aty = [0.0] * 3
+    for (rx, ry), (tx, ty) in zip(raw, target):
+        v = (rx, ry, 1.0)
+        for i in range(3):
+            for j in range(3):
+                ata[i][j] += v[i] * v[j]
+            atx[i] += v[i] * tx
+            aty[i] += v[i] * ty
+    row_x, row_y = _solve3(ata, atx), _solve3(ata, aty)
+    if row_x is None or row_y is None:
+        return None, None
+    m = row_x + row_y + [0.0, 0.0, 1.0]
+    err = max(math.hypot(row_x[0] * rx + row_x[1] * ry + row_x[2] - tx,
+                         row_y[0] * rx + row_y[1] * ry + row_y[2] - ty)
+              for (rx, ry), (tx, ty) in zip(raw, target))
+    return m, err
+
+def apply_saved_touch_calibration(cfg):
+    """Áp ma trận đã lưu (nếu có). Trả True khi đã áp."""
+    cal = cfg.get("touch_cal") if isinstance(cfg, dict) else None
+    if not isinstance(cal, dict) or not valid_touch_matrix(cal.get("matrix")):
+        return False
+    dev = find_touch_device(cal.get("device"))
+    if not dev:
+        logging.warning("Khong tim thay thiet bi cam ung de ap can chinh")
+        return False
+    return set_touch_matrix(dev, cal["matrix"])
+
 # Bộ giá trị mặc định của TOÀN BỘ phần "chữ VJ" (không đụng tới mode/w/h/x/y/scale_mode —
 # những field đó thuộc phần Mapping video, nút Reset không nên xoá luôn cấu hình mapping
 # đã căn chỉnh công phu cho từng màn LED). Dùng cho nút "↺ Reset cài đặt chữ".
@@ -2101,6 +2209,8 @@ class WebHandler(BaseHTTPRequestHandler):
         except Exception:
             old_cfg = {}
         data["text_live"] = "out" if old_cfg.get("text_live") == "out" else "in"
+        if isinstance(old_cfg.get("touch_cal"), dict):
+            data["touch_cal"] = old_cfg["touch_cal"]  # căn cảm ứng chỉ đặt từ màn cảm ứng
         n_items = len(parse_text_list(data["text_list"]))
         data["list_index"] = safe_int(old_cfg.get("list_index", 0), 0, lo=0, hi=max(0, n_items - 1))
         compose_text_fields(data)
@@ -3031,6 +3141,7 @@ class HMIApp:
         self.set_status("ĐANG QUÉT USB...", "busy")
         self.root.update()
         sync_usb_config()
+        self.apply_touch_calibration_on_start()  # đổi USB khác thì áp bản căn lưu trên USB đó
         self.reload_toggles_from_config()
         self.current_usb_path = find_usb_path(force_remount=True)  # bấm nút = quét thật sự, remount lại
         if self.current_usb_path:
@@ -3052,6 +3163,7 @@ class HMIApp:
 
     def auto_start(self):
         sync_usb_config()
+        self.apply_touch_calibration_on_start()  # bản căn lưu trên USB, phân vùng hệ thống khoá vẫn giữ
         self.reload_toggles_from_config()
         self.current_usb_path = find_usb_path(force_remount=True)  # lúc khởi động, video chưa phát -> remount an toàn
         if self.current_usb_path:
@@ -3226,6 +3338,182 @@ class HMIApp:
                 fill=tk.X, padx=40, pady=(0, 18), ipady=12)
         return pop
 
+    # ------------------------------------------------------------------ căn chỉnh cảm ứng
+    def apply_touch_calibration_on_start(self):
+        try:
+            if apply_saved_touch_calibration(load_config()):
+                logging.info("Da ap can chinh cam ung tu cau hinh")
+        except Exception:
+            logging.exception("Loi ap can chinh cam ung")
+
+    def open_touch_calibration(self):
+        """Màn mở đầu: bắt đầu căn / về mặc định / đóng."""
+        dev = find_touch_device((load_config().get("touch_cal") or {}).get("device"))
+        if not dev:
+            self.big_dialog(self.root, "KHÔNG THẤY CẢM ỨNG",
+                            "Máy không đọc được thiết bị cảm ứng qua lệnh xinput, nên chưa căn được.",
+                            HMI_AMBER, [("ĐÓNG", HMI_CARD, None)])
+            return
+        pop = self._popup()
+        pop.title("Touch")
+        self._header(pop, "✛ CĂN CẢM ỨNG", "ĐÓNG ✕", HMI_CARD)
+        has_cal = isinstance(load_config().get("touch_cal"), dict)
+        info = tk.Frame(pop, bg=HMI_PANEL)
+        info.pack(fill=tk.BOTH, expand=True, padx=6, pady=(6, 3))
+        tk.Label(info, text="Chạm thật chính giữa từng dấu + (4 dấu).\nXong phải bấm GIỮ trong 15 giây,\n"
+                            "không bấm thì máy tự trả về như cũ.",
+                 font=(HMI_FONT, 11, "bold"), bg=HMI_PANEL, fg=HMI_TEXT, justify=tk.CENTER).pack(expand=True)
+        usb_txt = "Lưu vào USB cùng file cấu hình." if self.current_usb_path else \
+                  "Chưa có USB: căn xong vẫn dùng được, nhưng tắt máy sẽ mất."
+        tk.Label(info, text=("Đang dùng bản căn đã lưu.  " if has_cal else "Đang dùng mặc định.  ") + usb_txt,
+                 font=(HMI_FONT, 8, "bold"), bg=HMI_PANEL, fg=HMI_MUTED, wraplength=440).pack(pady=(0, 8))
+        row = self._row(pop, 64, pady=(3, 8))
+
+        def start():
+            pop.destroy()
+            self.root.after(50, lambda: self.run_touch_calibration(dev))
+
+        def reset():
+            pop.destroy()
+            set_touch_matrix(dev, TOUCH_IDENTITY)
+            cfg = load_config()
+            if "touch_cal" in cfg:
+                cfg.pop("touch_cal")
+                atomic_write_json(JSON_FILE, cfg)
+                try:
+                    usb_path = find_usb_path()
+                    if usb_path:
+                        atomic_write_json(os.path.join(usb_path, "haituevent_config.json"), cfg)
+                except Exception:
+                    pass
+            self.big_dialog(self.root, "ĐÃ VỀ MẶC ĐỊNH", "Cảm ứng dùng lại thông số gốc của máy.",
+                            HMI_GREEN, [("OK", HMI_CARD, None)])
+
+        self._btn(row, "↺ VỀ MẶC ĐỊNH", HMI_CARD, reset, fg=HMI_AMBER, size=12).pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=3)
+        self._btn(row, "✛ BẮT ĐẦU CĂN", HMI_BLUE, start, size=13).pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=3)
+        return pop
+
+    def run_touch_calibration(self, dev):
+        old = get_touch_matrix(dev) or list(TOUCH_IDENTITY)
+        set_touch_matrix(dev, TOUCH_IDENTITY)  # lấy toạ độ gốc, không bị bản căn cũ làm lệch
+        W, H = self.root.winfo_screenwidth() or 480, self.root.winfo_screenheight() or 320
+        targets = [(int(W * fx), int(H * fy)) for fx, fy in ((0.1, 0.12), (0.9, 0.12), (0.9, 0.88), (0.1, 0.88))]
+        raw = []
+        state = {"job": None, "last": 0.0, "done": False}
+
+        win = tk.Toplevel(self.root)
+        win.geometry(f"{W}x{H}+0+0")
+        win.configure(bg="black")
+        win.config(cursor="none")
+        win.transient(self.root)
+        try: win.grab_set()
+        except tk.TclError: pass
+        cv = tk.Canvas(win, width=W, height=H, bg="black", highlightthickness=0)
+        cv.pack(fill=tk.BOTH, expand=True)
+
+        def restore(msg):
+            if state["done"]: return
+            state["done"] = True
+            set_touch_matrix(dev, old)
+            try: win.destroy()
+            except tk.TclError: pass
+            self.big_dialog(self.root, "ĐÃ TRẢ VỀ NHƯ CŨ", msg, HMI_AMBER, [("OK", HMI_CARD, None)])
+
+        def idle_timer():
+            if state["job"]: win.after_cancel(state["job"])
+            state["job"] = win.after(30000, lambda: restore("Không thấy chạm trong 30 giây, cảm ứng giữ như trước khi căn."))
+
+        def draw():
+            cv.delete("all")
+            i = len(raw)
+            tx, ty = targets[i]
+            cv.create_text(W // 2, H // 2 - 14, text=f"Chạm vào tâm dấu +   ({i + 1}/4)",
+                           fill=HMI_TEXT, font=(HMI_FONT, 13, "bold"))
+            cv.create_text(W // 2, H // 2 + 14, text="Dùng bút hoặc đầu móng tay cho chính xác",
+                           fill=HMI_MUTED, font=(HMI_FONT, 9, "bold"))
+            cv.create_line(tx - 18, ty, tx + 19, ty, fill=HMI_ACCENT, width=2)
+            cv.create_line(tx, ty - 18, tx, ty + 19, fill=HMI_ACCENT, width=2)
+            cv.create_oval(tx - 6, ty - 6, tx + 6, ty + 6, outline=HMI_ACCENT, width=2)
+            for j in range(i):
+                px, py = targets[j]
+                cv.create_oval(px - 4, py - 4, px + 4, py + 4, fill=HMI_GREEN, outline="")
+
+        def on_tap(event):
+            now = time.monotonic()
+            if state["done"] or now - state["last"] < 0.4: return  # bỏ chạm đúp / rung tay
+            state["last"] = now
+            raw.append((event.x_root / W, event.y_root / H))
+            idle_timer()
+            if len(raw) < 4:
+                draw()
+                return
+            norm_t = [(x / W, y / H) for x, y in targets]
+            m, err = fit_touch_matrix(raw, norm_t)
+            if m is None or err is None or err > 0.08 or not valid_touch_matrix(m):
+                raw.clear()
+                cv.delete("all")
+                cv.create_text(W // 2, H // 2, text="Các điểm chạm không khớp, làm lại từ đầu",
+                               fill=HMI_AMBER, font=(HMI_FONT, 12, "bold"))
+                win.after(1500, draw)
+                return
+            if not set_touch_matrix(dev, m):
+                restore("Máy không nhận thông số mới, cảm ứng giữ như trước khi căn.")
+                return
+            if state["job"]: win.after_cancel(state["job"])
+            confirm(m)
+
+        def confirm(m):
+            cv.unbind("<ButtonPress-1>")
+            cv.delete("all")
+            left = {"n": 15}
+            lbl = cv.create_text(W // 2, 40, text="", fill=HMI_TEXT, font=(HMI_FONT, 12, "bold"))
+            frame = tk.Frame(win, bg="black")
+            cv.create_window(W // 2, H // 2 + 20, window=frame, width=int(W * 0.8), height=int(H * 0.5))
+
+            def keep():
+                if state["done"]: return
+                state["done"] = True
+                if state["job"]: win.after_cancel(state["job"])
+                saved = self.current_usb_path is not None
+                try:
+                    save_config_fields({"touch_cal": {"device": dev, "matrix": [round(v, 6) for v in m]}})
+                except Exception:
+                    logging.exception("Loi luu can chinh cam ung")
+                    saved = False
+                try: win.destroy()
+                except tk.TclError: pass
+                self.big_dialog(self.root, "ĐÃ CĂN XONG",
+                                "Đã lưu vào USB, lần bật máy sau tự áp lại." if saved else
+                                "Đang dùng bản căn mới. Chưa lưu được vào USB, tắt máy sẽ mất.",
+                                HMI_GREEN if saved else HMI_AMBER, [("OK", HMI_CARD, None)])
+
+            def redo():
+                if state["done"]: return
+                state["done"] = True
+                if state["job"]: win.after_cancel(state["job"])
+                set_touch_matrix(dev, old)
+                try: win.destroy()
+                except tk.TclError: pass
+                self.root.after(50, lambda: self.run_touch_calibration(dev))
+
+            self._btn(frame, "↺ LÀM LẠI", HMI_CARD, redo, size=12).pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=4)
+            self._btn(frame, "✓ GIỮ", HMI_GREEN, keep, size=18).pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=4)
+
+            def tick():
+                if state["done"]: return
+                if left["n"] <= 0:
+                    restore("Không bấm GIỮ trong 15 giây, cảm ứng giữ như trước khi căn.")
+                    return
+                cv.itemconfigure(lbl, text=f"Bấm thử GIỮ. Tự trả về như cũ sau {left['n']} giây")
+                left["n"] -= 1
+                state["job"] = win.after(1000, tick)
+            tick()
+
+        cv.bind("<ButtonPress-1>", on_tap)
+        draw()
+        idle_timer()
+        return win
+
     def big_dialog(self, parent, title, text, color, buttons):
         """Hộp thoại phủ kín 480x320, nút to dễ chạm (messagebox mặc định nút bé tí trên LCD 3.5").
         buttons: [(nhãn, màu, hàm hoặc None)] — bấm nút nào cũng đóng hộp thoại trước."""
@@ -3315,8 +3603,9 @@ class HMIApp:
             self.root.after(50, fn)
 
         frame_sys = self._row(pop, 44, pady=3)
-        self._btn(frame_sys, "📡 Wi-Fi dự phòng + QR", "#0d9488", lambda: open_after_close(self.enable_wifi_hotspot), size=10).pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
-        self._btn(frame_sys, "▦ QR trang chỉnh", HMI_BLUE, lambda: open_after_close(self.show_qr_panel), size=10).pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
+        self._btn(frame_sys, "📡 Wi-Fi + QR", "#0d9488", lambda: open_after_close(self.enable_wifi_hotspot), size=10).pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
+        self._btn(frame_sys, "▦ QR web", HMI_BLUE, lambda: open_after_close(self.show_qr_panel), size=10).pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
+        self._btn(frame_sys, "✛ Căn cảm ứng", HMI_VIOLET, lambda: open_after_close(self.open_touch_calibration), size=10).pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
         frame_pwr = self._row(pop, 40, pady=3)
         self._btn(frame_pwr, "↻ Khởi động lại", HMI_CARD, lambda: self.confirm_power(pop, "reboot"), fg="#fbbf24", size=10).pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
         self._btn(frame_pwr, "⏻ Tắt máy", HMI_CARD, lambda: self.confirm_power(pop, "poweroff"), fg="#f87171", size=10).pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
