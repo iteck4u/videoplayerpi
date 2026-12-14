@@ -620,6 +620,61 @@ local function text_span(base_x)
     return base_x - w / 2, base_x + w / 2
 end
 
+-- Bố cục cho Lượn sóng: vị trí ngang (bút) của từng chữ trong dòng + bề ngang từng dòng, đo bằng
+-- chính libass qua overlay ẩn (compute_bounds) — chỉ đo lại khi chữ/cỡ/khoảng cách/co giãn đổi.
+-- mpv cũ không có compute_bounds thì ước lượng 0,62 × cỡ chữ như trước.
+local wave_cache_key, wave_cache = nil, nil
+local measure_ov = nil
+
+local function ink_right(text)
+    if not mp.create_osd_overlay then return nil end
+    if not measure_ov then
+        measure_ov = mp.create_osd_overlay("ass-events")
+        measure_ov.hidden = true
+        measure_ov.compute_bounds = true
+    end
+    measure_ov.res_x, measure_ov.res_y = screen_w, screen_h
+    measure_ov.data = text
+    local ok, r = pcall(function() return measure_ov:update() end)
+    if ok and type(r) == "table" and r.x1 then return r.x1 end
+    return nil
+end
+
+local function wave_layout()
+    local key = (data.ass or "") .. "|" .. scale_tag() .. "|" .. screen_w .. "x" .. screen_h
+    if key == wave_cache_key and wave_cache then return wave_cache end
+    local header = (data.ass or ""):match("^{[^}]-}") or "{}"
+    local pre = "{\\an7\\pos(0,0)" .. scale_tag() .. "}" .. header
+    local sx = select(1, scale_values())
+    local lay = { lines = {}, widths = {}, chars = {} }
+    local k = 0
+    for li, line in ipairs(text_lines()) do
+        local fs = tonumber(line.fs) or 80
+        local head = string.format("{\\fs%d\\c%s}", fs,
+            (line.c and line.c ~= "") and line.c or hex_to_ass_bgr(data.color))
+        lay.lines[li] = { head = head }
+        local step = fs * 0.62 * sx / 100 + letter_spacing()
+        local prefix, n = {}, 0
+        for _, ch in ipairs(utf8_chars(line.t or "")) do
+            local a = ass_char(ch)
+            prefix[#prefix + 1] = a
+            n = n + 1
+            if ch ~= " " then
+                k = k + 1
+                local x
+                local r1 = ink_right(pre .. head .. table.concat(prefix))
+                local r2 = r1 and ink_right(pre .. head .. a)
+                if r1 and r2 then x = r1 - r2 else x = (n - 1) * step end
+                lay.chars[#lay.chars + 1] = { line = li, ch = a, x = x, k = k }
+            end
+        end
+        local w = ink_right(pre .. head .. table.concat(prefix))
+        lay.widths[li] = w or n * step
+    end
+    wave_cache_key, wave_cache = key, lay
+    return lay
+end
+
 local function count_chars()
     local n = 0
     for _, line in ipairs(text_lines()) do
@@ -805,30 +860,34 @@ function draw_marquee_impl()
         ass:append(string.format("{\\an%d%s}", an, scale_tag()) .. inject_fade(apply_border_style(data.ass, outline_bgr, text_bgr)))
 
     elseif data.effect == "char_pop" then
-        -- FIX: hiệu ứng "Lượn sóng" giờ chạy SIN theo TỪNG KÝ TỰ thật (đúng nghĩa
-        -- char_pop/wave của phần mềm VJ), thay vì dịch cả khối chữ lên xuống như bản cũ.
-        -- Mỗi ký tự là 1 dialogue event ASS riêng (bắt buộc: \pos chỉ có tác dụng nếu
-        -- đặt riêng từng event — nhiều \pos trong cùng 1 event sẽ bị libass bỏ qua).
-        local t = mp.get_time()
-        local text = display_text():gsub("\n", " ")
+        -- Lượn sóng: từng chữ nhấp nhô theo sóng sin, mỗi chữ 1 event riêng (\\pos chỉ áp được cho cả
+        -- event). Vị trí từng chữ lấy từ wave_layout(): đo thật bằng libass 1 lần mỗi khi đổi chữ,
+        -- nên chữ xếp đúng như chữ tĩnh (đúng độ rộng từng chữ, khoảng cách chữ, nhiều dòng).
+        -- Event của mỗi chữ chỉ có chữ đó + khoảng trắng giữ chỗ các dòng khác -> vẽ nhẹ như bản cũ.
+        local lay = wave_layout()
         local size = tonumber(data.size) or 80
-        local bgr = text_bgr or hex_to_ass_bgr(data.color)
-        local style = apply_border_style(string.format("{\\fn%s\\c%s%s\\fs%d%s}", data.font or "Arial Black", bgr, border_tag(data.border, bgr), size, scale_tag()), outline_bgr, text_bgr)
-        local chars = utf8_chars(text)
-        local step = size * 0.62 + letter_spacing()
-        local total_w = #chars * step
-        local start_x = base_x - total_w / 2
-        if data.pos_h == "left" then start_x = base_x
-        elseif data.pos_h == "right" then start_x = base_x - total_w end
-
-        for i, ch in ipairs(chars) do
-            if ch ~= " " then
-                local cx = start_x + (i - 1) * step
-                local dy = math.sin(t * data.speed * 2 + i * 0.5) * (size * 0.22)
-                ass:new_event()
-                ass:pos(cx, base_y + dy)
-                ass:append(string.format("{\\an%d}", an) .. style .. ch)
+        local amp = size * 0.22 * (tonumber(data.text_scale_y) or 100) / 100
+        local header = apply_border_style(data.ass:match("^{[^}]-}") or "{}", outline_bgr, text_bgr)
+        local an_left = an - ((an - 1) % 3)  -- cùng hàng dọc với \\an đang chọn, neo trái
+        local col = (an - 1) % 3            -- 0 trái, 1 giữa, 2 phải
+        local atag = vis < 1 and string.format("\\alpha&H%02X&", mix_alpha(0, vis)) or ""
+        for _, c in ipairs(lay.chars) do
+            local lw = lay.widths[c.line]
+            local x0 = base_x
+            if col == 1 then x0 = base_x - lw / 2 elseif col == 2 then x0 = base_x - lw end
+            local dy = math.sin(now * data.speed * 2 + c.k * 0.5) * amp
+            dy = math.floor(dy / 2 + 0.5) * 2
+            local body = {}
+            for li, ln in ipairs(lay.lines) do
+                if li > 1 then body[#body + 1] = "\\N" end
+                body[#body + 1] = ln.head
+                body[#body + 1] = (li == c.line) and c.ch or "\\h"
             end
+            local line = header .. table.concat(body)
+            if text_bgr then line = line:gsub("\\c" .. hex_to_ass_bgr(data.color), "\\c" .. text_bgr) end
+            ass:new_event()
+            ass:pos(x0 + c.x, base_y + dy)
+            ass:append(string.format("{\\an%d%s%s}", an_left, scale_tag(), atag) .. line)
         end
 
     elseif data.effect == "zoom" then
@@ -1163,7 +1222,7 @@ function draw_marquee_impl()
 
     if is_standby_background() then append_standby_footer(ass) end
     local out_text = ass.text
-    if vis < 1 and data.effect ~= "chase" and data.effect ~= "decode"
+    if vis < 1 and data.effect ~= "chase" and data.effect ~= "decode" and data.effect ~= "char_pop"
             and data.effect ~= "word_pop" and data.effect ~= "grow_up" then
         local tag = string.format("{\\alpha&H%02X&}", mix_alpha(0, vis))
         out_text = out_text:gsub("({\\pos%([^)]*%)})", "%1" .. tag)

@@ -157,6 +157,15 @@ khoảng 1/3 giữa là hình -> LED không full. PIP bị y hệt (khung bị b
   trả thêm thẻ riêng từng ký tự; `scale_values()` cho cỡ gốc). Tất cả chạy 1 lần rồi giữ 2,6 giây
   (`anim_phase`); chế độ VÀO/RA thì chạy 1 lần lúc bấm VÀO. Giới hạn ~30 lần/giây như chase.
 
+### Sửa Lượn sóng (char_pop) xếp chữ sai
+- Bản cũ đặt từng chữ cách đều 0,62 × cỡ chữ nên chữ thưa/lệch, gộp mọi dòng thành 1 dòng.
+- Giờ `wave_layout()` đo vị trí từng chữ bằng chính libass (overlay ẩn `compute_bounds`, đo 1 lần
+  khi đổi chữ/cỡ/khoảng cách/co giãn): bút chữ j = mép phải(đoạn đầu tới j) − mép phải(chữ j đứng
+  riêng). Mỗi chữ 1 event chỉ chứa chữ đó, các dòng khác là `\h` giữ chỗ để dòng nào ở đúng
+  dòng đó; neo trái cùng hàng dọc với \an. CPU đo trên máy thử ngang bản cũ (39% so với 42%).
+  Bản thử vẽ nguyên dòng cho mỗi chữ thì đúng nhưng tốn gấp đôi CPU nên bỏ.
+- mpv quá cũ không có `compute_bounds` thì tự quay về ước lượng 0,62 × cỡ (vẫn căn giữa đúng).
+
 ## 3. Cách kiểm tra trên Pi + LED
 
 1. `git fetch && git checkout fix/portrait-led-full`, khởi động lại service
@@ -183,6 +192,7 @@ khoảng 1/3 giữa là hình -> LED không full. PIP bị y hệt (khung bị b
     tên tiếp theo, âm lượng; màn cảm ứng và LED đổi theo trong khoảng 1 giây.
 15. Chữ VJ: thử 6 hiệu ứng mới và cỡ viền − + (HMI và web), mỗi cái bấm FPS/CPU khi đang phát
 16. Khoảng cách chữ − + (HMI, web) và 4 kiểu typo mới; với `word_pop` / `grow_up` xem CPU khi tên dài
+17. Lượn sóng: chữ phải xếp giống hệt chữ tĩnh (thử cả bố cục tiêu đề + tên); xem `mpv --version` (cần 0.33 trở lên để đo chữ thật)
     video 1080p; glitch và quét sáng là 2 cái tốn nhất.
 
 ## 4. Chưa xác minh
