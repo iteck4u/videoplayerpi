@@ -2163,7 +2163,7 @@ HMI_CATEGORIES = [
 HMI_VIDEO_MODES = [
     ("full", "TRÀN VIỀN 16:9", "Phát nguyên khung 1920×1080"),
     ("crop", "PIP", "Vùng W/H/X/Y đã chỉnh trên web"),
-    ("portrait_crop", "THEO TỈ LỆ MÀN LED", "Màn dọc / gần vuông: cắt giữa đúng tỉ lệ, xuất 1920×1080"),
+    ("portrait_crop", "THEO TỈ LỆ MÀN LED", "Dọc / gần vuông: cắt giữa đúng tỉ lệ, ra 1920×1080"),
 ]
 PORTRAIT_PRESETS = [(2, 3), (3, 4), (9, 16), (1, 2)]
 
