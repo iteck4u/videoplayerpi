@@ -370,6 +370,44 @@ def sanitize_wedding_lines(raw):
                     "join": bool(item.get("join")) and len(out) > 0})
     return out
 
+# Bố cục "Tiêu đề + tên": 2 hàng, mỗi hàng tự chọn phông, cỡ (px), màu, co ngang/dọc, dời vị trí
+# và hiệu ứng ("" = theo hiệu ứng chung ở phần Kiểu chữ). Hàng 1 là tiêu đề (ô Tiêu đề), hàng 2 là
+# tên (ô Nội dung hoặc tên đang chọn trong danh sách).
+TITLE_ROW_COUNT = 2
+LIST_AUTO_MIN, LIST_AUTO_MAX = 2, 600
+
+def default_title_rows(cfg):
+    size = safe_int(cfg.get("size", 80), 80, lo=10, hi=300)
+    pct = safe_int(cfg.get("title_size_pct", 45), 45, lo=20, hi=100)
+    tcol = str(cfg.get("title_color", "#ffffff"))
+    ncol = str(cfg.get("color", "#00ffff"))
+    base = {"font": "", "sx": 100, "sy": 100, "ox": 0, "oy": 0, "effect": ""}
+    return [dict(base, size=max(10, round(size * pct / 100)), color=tcol if HEX_COLOR_RE.match(tcol) else "#ffffff"),
+            dict(base, size=size, color=ncol if HEX_COLOR_RE.match(ncol) else "#00ffff")]
+
+def sanitize_title_rows(raw, cfg):
+    """2 hàng của bố cục Tiêu đề + tên, hợp lệ, từ list hoặc chuỗi JSON của form web."""
+    if isinstance(raw, str):
+        try: raw = json.loads(raw)
+        except Exception: raw = None
+    defs = default_title_rows(cfg)
+    if not isinstance(raw, list): return defs
+    out = []
+    for i in range(TITLE_ROW_COUNT):
+        item = raw[i] if i < len(raw) and isinstance(raw[i], dict) else {}
+        d = defs[i]
+        color = str(item.get("color", d["color"]))
+        eff = str(item.get("effect", ""))
+        out.append({"font": clean_font_name(item.get("font", d["font"])),
+                    "size": safe_int(item.get("size", d["size"]), d["size"], lo=10, hi=300),
+                    "color": color if HEX_COLOR_RE.match(color) else d["color"],
+                    "sx": safe_int(item.get("sx", 100), 100, lo=WEDDING_SCALE_MIN, hi=WEDDING_SCALE_MAX),
+                    "sy": safe_int(item.get("sy", 100), 100, lo=WEDDING_SCALE_MIN, hi=WEDDING_SCALE_MAX),
+                    "ox": safe_int(item.get("ox", 0), 0, lo=-WEDDING_OFFSET_X, hi=WEDDING_OFFSET_X),
+                    "oy": safe_int(item.get("oy", 0), 0, lo=-WEDDING_OFFSET_Y, hi=WEDDING_OFFSET_Y),
+                    "effect": eff if eff in TEXT_EFFECTS else ""})
+    return out
+
 def compose_text_lines(cfg):
     """[(chữ, cỡ px, màu hex, phông hoặc "", cùng hàng dòng trên, co ngang %, co dọc %, dời x, dời y)]
     theo bố cục. Độ dời là của cả hàng (lấy từ dòng đầu hàng)."""
@@ -384,13 +422,12 @@ def compose_text_lines(cfg):
                                              x["sx"], x["sy"]) + row_off)
         return lines or [(" ", size, color, "", False, 100, 100, 0, 0)]
     if cfg.get("layout") == "title_name":
-        pct = safe_int(cfg.get("title_size_pct", 45), 45, lo=20, hi=100)
-        small = max(8, round(size * pct / 100))
-        tcolor = cfg.get("title_color", "#ffffff")
+        r1, r2 = sanitize_title_rows(cfg.get("title_rows"), cfg)
         lines = []
-        if str(cfg.get("title_text", "")).strip(): lines.append((str(cfg["title_text"]).strip(), small, tcolor, "", False, 100, 100, 0, 0))
-        lines.append((name, size, color, "", False, 100, 100, 0, 0))
-        if str(cfg.get("sub_text", "")).strip(): lines.append((str(cfg["sub_text"]).strip(), small, tcolor, "", False, 100, 100, 0, 0))
+        if str(cfg.get("title_text", "")).strip():
+            lines.append((str(cfg["title_text"]).strip(), r1["size"], r1["color"], r1["font"], False,
+                          r1["sx"], r1["sy"], r1["ox"], r1["oy"]))
+        lines.append((name, r2["size"], r2["color"], r2["font"], False, r2["sx"], r2["sy"], r2["ox"], r2["oy"]))
         return lines
     return [(ln, size, color, "", False, 100, 100, 0, 0) for ln in name.replace("\r", "").split("\n")]
 
@@ -441,15 +478,36 @@ def compose_text_fields(cfg):
                               **({"sx": lsx, "sy": lsy} if has_ls else {}),
                               **({"ox": ox, "oy": oy} if has_off else {}))
                          for t, fs, c, fn, join, lsx, lsy, ox, oy in lines]
+    # Bố cục Tiêu đề + tên: mỗi hàng 1 event riêng với hiệu ứng riêng (marquee.lua vẽ từng hàng).
+    if cfg.get("layout") == "title_name":
+        rows_cfg = sanitize_title_rows(cfg.get("title_rows"), cfg)
+        rows = []
+        has_title = bool(str(cfg.get("title_text", "")).strip())
+        for k, (t, fs, col, fn, join, lsx, lsy, ox, oy) in enumerate(lines):
+            rc = rows_cfg[k if has_title else 1]
+            f = fn or font
+            head = build_ass_string(f, col if HEX_COLOR_RE.match(str(col)) else color, fs, border, "", bsize, bcolor, lsp)
+            head = head[:head.index("}") + 1]
+            scaled = lsx != 100 or lsy != 100
+            ls = f"{{\\lsx{lsx}\\lsy{lsy}}}" if scaled else ""
+            tl = dict({"t": t, "fs": fs, "c": hex_to_ass_color(col, color), "fn": f}, **({"sx": lsx, "sy": lsy} if scaled else {}))
+            rows.append({"ass": head + ls + ass_escape(t) + "{\\r}", "text_lines": [tl], "display_text": t,
+                         "fs": fs, "sy": lsy, "ox": ox, "oy": oy, "effect": rc["effect"], "color": col, "font": f})
+        cfg["rows"] = rows
+    else:
+        cfg.pop("rows", None)
     return cfg
 
-def save_config_fields(updates, recompose=False):
-    """Như save_config_field nhưng ghi nhiều field 1 lần (atomic), có thể dựng lại chữ."""
+def save_config_fields(updates, recompose=False, persist=True):
+    """Như save_config_field nhưng ghi nhiều field 1 lần (atomic), có thể dựng lại chữ.
+    persist=False: chỉ ghi file đang chạy, không ghi USB (tự chuyển tên vài giây 1 lần, đỡ mòn USB)."""
     cfg = load_config()
     cfg.update(updates)
     if recompose:
         compose_text_fields(cfg)
     atomic_write_json(JSON_FILE, cfg)
+    if not persist:
+        return cfg
     try:
         usb_path = find_usb_path()
         if usb_path:
@@ -708,6 +766,7 @@ DEFAULT_TEXT_FIELDS = {
     "layout": "single", "title_text": "", "sub_text": "", "title_size_pct": 45, "title_color": "#ffffff",
     "wedding_lines": DEFAULT_WEDDING_LINES,
     "list_enabled": "off", "text_list": "", "list_index": 0,
+    "list_auto": "off", "list_auto_sec": 8,
 }
 
 def get_network_info():
@@ -1252,6 +1311,12 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     .file-empty { padding:18px; border:1px dashed #26324d; border-radius:10px; color:#8b9bb8; text-align:center; }
     @media (max-width:520px) { .file-item { grid-template-columns:36px minmax(0,1fr) auto; gap:8px; padding:8px; } .file-item-icon { width:36px; height:36px; } }
     .stepper { display:flex; gap:6px; align-items:stretch; margin-bottom:14px; }
+    .tn-row .tn-cap { font-size:15px; color:#e6edf7; }
+    .tn-row .tn-txt { font-size:17px; margin:0 0 8px; }
+    .tn-row .tn-note { margin:0 0 8px; }
+    .tn-eff { display:flex; gap:8px; align-items:center; margin-top:8px; }
+    .tn-eff span { font-size:13px; color:#8b9bb8; flex:0 0 auto; }
+    .tn-eff select { margin:0; flex:1; }
     .wd-row { background:#0f1730; border:1px solid #26324d; border-radius:12px; padding:10px; margin-bottom:10px; }
     .wd-row .wd-top { display:flex; gap:6px; align-items:center; margin-bottom:8px; }
     .wd-row .wd-top .wd-n { width:26px; height:26px; flex:0 0 26px; border-radius:50%; background:#22d3ee; color:#0b1224; font-weight:900; font-size:13px; display:flex; align-items:center; justify-content:center; }
@@ -1555,6 +1620,66 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         if (!Array.isArray(l)) l = [];
         wdRender(l);
     }
+    const TN_EFFECTS = ___TN_EFFECTS___;
+    function tnEffOptions(sel) {
+        let h = '<option value="">Theo hiệu ứng chung</option>';
+        TN_EFFECTS.forEach(e => { h += '<option value="' + e[0] + '"' + (e[0] === sel ? ' selected' : '') + '>' + e[1] + '</option>'; });
+        return h;
+    }
+    function tnStep(btn, delta) {
+        const el = btn.parentNode.querySelector('input');
+        el.value = Math.max(10, Math.min(300, (parseInt(el.value, 10) || 80) + delta));
+    }
+    function tnSec(delta) {
+        const el = document.getElementById('list_auto_sec');
+        el.value = Math.max(___LA_MIN___, Math.min(___LA_MAX___, (parseInt(el.value, 10) || 8) + delta));
+    }
+    function tnRender(rows) {
+        for (let i = 0; i < 2; i++) {
+            const box = document.getElementById('tn_r' + i);
+            if (!box) continue;
+            const r = rows[i] || {};
+            box.innerHTML = '<div class="wd-grid"><select class="wd-f">' + wdFontOptions(r.font || '') + '</select>'
+                + '<div class="stepper"><button type="button" onclick="tnStep(this,-5)">−</button>'
+                + '<input type="number" class="wd-s" min="10" max="300"><button type="button" onclick="tnStep(this,5)">+</button></div>'
+                + '<input type="color" class="wd-c" title="Màu hàng"></div>'
+                + '<div class="tn-eff"><span>Hiệu ứng hàng ' + (i + 1) + '</span><select class="tn-e">' + tnEffOptions(r.effect || '') + '</select></div>'
+                + '<div class="wd-sc"><div><span>Ngang %</span><div class="stepper"><button type="button" onclick="wdScale(this,-5)">−</button>'
+                + '<input type="number" class="wd-sx" min="___WD_SMIN___" max="___WD_SMAX___"><button type="button" onclick="wdScale(this,5)">+</button></div></div>'
+                + '<div><span>Dọc %</span><div class="stepper"><button type="button" onclick="wdScale(this,-5)">−</button>'
+                + '<input type="number" class="wd-sy" min="___WD_SMIN___" max="___WD_SMAX___"><button type="button" onclick="wdScale(this,5)">+</button></div></div></div>'
+                + '<div class="wd-sc"><div><span>Dời ngang (px)</span><div class="stepper"><button type="button" onclick="wdNudge(this,-10)">←</button>'
+                + '<input type="number" class="wd-ox" min="-___WD_OX___" max="___WD_OX___"><button type="button" onclick="wdNudge(this,10)">→</button></div></div>'
+                + '<div><span>Dời dọc (px)</span><div class="stepper"><button type="button" onclick="wdNudge(this,-10)">↑</button>'
+                + '<input type="number" class="wd-oy" min="-___WD_OY___" max="___WD_OY___"><button type="button" onclick="wdNudge(this,10)">↓</button></div></div></div>';
+            box.querySelector('.wd-s').value = r.size || 80;
+            box.querySelector('.wd-c').value = /^#[0-9a-fA-F]{6}$/.test(r.color || '') ? r.color : '#ffffff';
+            box.querySelector('.wd-sx').value = r.sx || 100;
+            box.querySelector('.wd-sy').value = r.sy || 100;
+            box.querySelector('.wd-ox').value = r.ox || 0;
+            box.querySelector('.wd-oy').value = r.oy || 0;
+        }
+    }
+    function tnRead() {
+        const out = [];
+        for (let i = 0; i < 2; i++) {
+            const b = document.getElementById('tn_r' + i);
+            if (!b || !b.querySelector('.wd-s')) return null;
+            out.push({font: b.querySelector('.wd-f').value,
+                size: Math.max(10, Math.min(300, parseInt(b.querySelector('.wd-s').value, 10) || 80)),
+                color: b.querySelector('.wd-c').value,
+                sx: wdClamp(b.querySelector('.wd-sx').value), sy: wdClamp(b.querySelector('.wd-sy').value),
+                ox: wdOff(b.querySelector('.wd-ox').value, ___WD_OX___), oy: wdOff(b.querySelector('.wd-oy').value, ___WD_OY___),
+                effect: b.querySelector('.tn-e').value});
+        }
+        return out;
+    }
+    function tnInit() {
+        let r = [];
+        try { r = JSON.parse(document.getElementById('title_rows').value || '[]'); } catch (e) { r = []; }
+        tnRender(Array.isArray(r) ? r : []);
+    }
+    window.addEventListener('DOMContentLoaded', tnInit);
     function layoutChanged() {
         const v = document.getElementById('layout').value;
         document.getElementById('layout_box').style.display = v === 'title_name' ? 'block' : 'none';
@@ -1566,6 +1691,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     function saveData() {
         constrainMappingGeometry();
         if (document.getElementById('wd_rows')) document.getElementById('wedding_lines').value = JSON.stringify(wdRead());
+        const tnRows = tnRead(); if (tnRows) document.getElementById('title_rows').value = JSON.stringify(tnRows);
         document.getElementById('post_mode').value = document.getElementById('video_mode').value;
         ['w', 'h', 'x', 'y'].forEach(k => document.getElementById('post_'+k).value = document.getElementById('map_'+k).value);
         document.getElementById('post_scale_mode').value = document.getElementById('scale_mode').value;
@@ -1591,7 +1717,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         document.getElementById('post_text_y2').value = document.getElementById('text_y2').value;
         document.getElementById('post_text_scale_x').value = document.getElementById('text_scale_x').value;
         document.getElementById('post_text_auto_fit').value = document.getElementById('text_auto_fit').value;
-        ['chase_width', 'show_mode', 'layout', 'title_text', 'sub_text', 'title_size_pct', 'title_color',
+        ['chase_width', 'show_mode', 'layout', 'title_text', 'title_rows', 'list_auto', 'list_auto_sec',
          'list_enabled', 'text_list', 'border_size', 'border_color', 'letter_spacing', 'wedding_lines'].forEach(k => document.getElementById('post_' + k).value = document.getElementById(k).value);
         document.getElementById('post_text_scale_y').value = document.getElementById('text_scale_y').value;
         document.getElementById('post_pos_mode').value = document.getElementById('pos_mode').value;
@@ -1881,6 +2007,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                         <div><small id="rc_n_cap">TÊN TRONG DANH SÁCH</small><b id="rc_n_name">—</b></div>
                         <button id="rc_n_next" onclick="rcSend('text_next')">▶</button>
                     </div>
+                    <div class="rc-row">
+                        <button id="rc_n_auto" onclick="rcSend('text_auto')">Tự chuyển tên: —</button>
+                    </div>
                     <div class="rc-step">
                         <button onclick="rcSend('text_ef-')">◀</button>
                         <div><small>HIỆU ỨNG</small><b id="rc_ef">—</b></div>
@@ -1949,7 +2078,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                             <label>Bố cục</label>
                             <select id="layout" onchange="layoutChanged()">
                                 <option value="single" ___LAYOUT_SINGLE___>Một khối chữ</option>
-                                <option value="title_name" ___LAYOUT_TITLE___>Tiêu đề + tên + dòng phụ</option>
+                                <option value="title_name" ___LAYOUT_TITLE___>Tiêu đề + tên (2 hàng chỉnh riêng)</option>
                                 <option value="wedding" ___LAYOUT_WEDDING___>Phông cưới (từng dòng chỉnh riêng)</option>
                             </select>
                         </div>
@@ -1962,15 +2091,18 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                         </div>
                     </div>
                     <div id="layout_box" class="sub" style="display:___LAYOUT_BOX_DISPLAY___;">
-                        <div class="row">
-                            <div><label>Tiêu đề (dòng trên)</label><input type="text" id="title_text" maxlength="80" value="___VAL_TITLE_TEXT___" placeholder="LỄ THÀNH HÔN"></div>
-                            <div><label>Dòng phụ (dòng dưới)</label><input type="text" id="sub_text" maxlength="80" value="___VAL_SUB_TEXT___" placeholder="12.12.2026"></div>
+                        <div class="wd-row tn-row">
+                            <div class="wd-top"><span class="wd-n">1</span><b class="tn-cap">Hàng 1 · Tiêu đề</b></div>
+                            <input type="text" id="title_text" class="tn-txt" maxlength="80" value="___VAL_TITLE_TEXT___" placeholder="LỄ THÀNH HÔN (để trống = bỏ hàng này)">
+                            <div id="tn_r0"></div>
                         </div>
-                        <div class="row">
-                            <div><label>Cỡ 2 dòng nhỏ (% cỡ tên)</label><input type="number" id="title_size_pct" min="20" max="100" value="___VAL_TITLE_PCT___"></div>
-                            <div><label>Màu 2 dòng nhỏ</label><input type="color" id="title_color" value="___VAL_TITLE_COLOR___"></div>
+                        <div class="wd-row tn-row">
+                            <div class="wd-top"><span class="wd-n">2</span><b class="tn-cap">Hàng 2 · Tên</b></div>
+                            <p class="hint tn-note">Chữ lấy từ ô Nội dung, hoặc tên đang chọn nếu bật Danh sách tên (TIẾP / LÙI trên màn cảm ứng, hoặc Tự chuyển tên).</p>
+                            <div id="tn_r1"></div>
                         </div>
-                        <p class="hint">Tên to lấy từ ô Nội dung (hoặc từ danh sách tên nếu bật), cỡ và màu theo phần Kiểu chữ.</p>
+                        <p class="hint">Mỗi hàng chọn phông, cỡ (px), màu, hiệu ứng riêng. Ngang % / Dọc % co giãn khi màn LED sai tỉ lệ (100 = chuẩn). Dời ngang / dọc (px) xê dịch riêng hàng đó. Hiệu ứng "Theo hiệu ứng chung" lấy theo phần Hiệu ứng. Viền, khoảng cách chữ và vị trí chung vẫn theo phần Kiểu chữ.</p>
+                        <textarea id="title_rows" style="display:none">___VAL_TITLE_ROWS___</textarea>
                     </div>
                     <div id="wedding_box" class="sub" style="display:___WEDDING_BOX_DISPLAY___;">
                         <label>Các dòng phông cưới (trên xuống dưới)</label>
@@ -1986,6 +2118,13 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                         <label>Mỗi dòng một tên</label>
                         <textarea id="text_list" rows="6" maxlength="8000" placeholder="Nguyễn Văn An&#10;Trần Thị Bình">___VAL_TEXT_LIST___</textarea>
                         <p class="preview">___LIST_NOW___</p>
+                        <div class="row">
+                            <div><label>Tự chuyển tên</label>
+                                <select id="list_auto"><option value="off" ___LIST_AUTO_OFF___>Tắt — bấm TIẾP / LÙI</option><option value="on" ___LIST_AUTO_ON___>Bật — tự chuyển</option></select></div>
+                            <div><label>Mỗi tên hiện (giây)</label>
+                                <div class="stepper"><button type="button" onclick="tnSec(-1)">−</button><input type="number" id="list_auto_sec" min="___LA_MIN___" max="___LA_MAX___" value="___VAL_LIST_AUTO_SEC___"><button type="button" onclick="tnSec(1)">+</button></div></div>
+                        </div>
+                        <p class="hint">Bật thì mỗi tên hiện đủ số giây rồi sang tên kế, hết danh sách quay lại tên đầu. Chữ đang RA hoặc đang tắt thì dừng đếm. Bấm TIẾP / LÙI vẫn được, đếm lại từ tên mới. Bật tắt nhanh bằng nút AUTO trên màn cảm ứng.</p>
                     </div>
                 </div>
             </div>
@@ -2308,6 +2447,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                         <li><b>Cỡ viền</b>: chỉnh − / + từ 0 đến 20 px, thêm viền màu tự chọn, viền + bóng dài, bóng mềm.</li>
                         <li><b>Khoảng cách chữ</b>: chỉnh − / + (−10 đến 60 px) trên web và màn cảm ứng.</li>
                         <li><b>Phông cưới</b>: bố cục mới, mỗi dòng tự chọn phông, cỡ chữ và màu; xếp ngang cùng hàng; thêm, xoá, đổi chỗ dòng; mặc định để trống chữ; co ngang / dọc từng dòng (bù màn LED sai tỉ lệ) và dời vị trí từng hàng trên web.</li>
+                        <li><b>Tiêu đề + tên</b>: còn 2 hàng, mỗi hàng chọn riêng phông, cỡ, màu, co giãn, vị trí và hiệu ứng; thêm <b>Tự chuyển tên</b> theo số giây (vòng lại tên đầu), nút AUTO trên màn cảm ứng và trang điều khiển.</li>
                         <li><b>4 kiểu chữ typo</b>: giãn chữ khép vào, đóng dấu, từng từ bật ra, chữ mọc lên.</li>
                         <li>Chế độ "Theo tỉ lệ màn LED": chỉnh tỉ lệ màn (vd 2×3, 3×2,5) trên web và màn cảm ứng, luôn phủ kín output 1920×1080; tự xoay video quay dọc bằng điện thoại.</li>
                         <li>Chữ VJ: chase sáng từng chữ, giải mã chữ, bấm VÀO/RA trên màn cảm ứng, bố cục tiêu đề + tên + dòng phụ, danh sách tên bấm TIẾP/LÙI.</li>
@@ -2399,9 +2539,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <input type="hidden" name="layout" id="post_layout">
         <input type="hidden" name="wedding_lines" id="post_wedding_lines">
         <input type="hidden" name="title_text" id="post_title_text">
-        <input type="hidden" name="sub_text" id="post_sub_text">
-        <input type="hidden" name="title_size_pct" id="post_title_size_pct">
-        <input type="hidden" name="title_color" id="post_title_color">
+        <input type="hidden" name="title_rows" id="post_title_rows">
+        <input type="hidden" name="list_auto" id="post_list_auto">
+        <input type="hidden" name="list_auto_sec" id="post_list_auto_sec">
         <input type="hidden" name="list_enabled" id="post_list_enabled">
         <input type="hidden" name="text_list" id="post_text_list">
         <input type="hidden" name="return_tab" id="post_return_tab" value="2">
@@ -2515,6 +2655,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         rcEl('rc_t_out').className = 'big' + (manual && t.live !== 'in' ? ' out-on' : '');
         var hasList = t.list_enabled && t.list.length > 0;
         rcEl('rc_n_prev').disabled = !hasList; rcEl('rc_n_next').disabled = !hasList;
+        rcEl('rc_n_auto').disabled = !hasList;
+        rcEl('rc_n_auto').textContent = (hasList && t.list_auto) ? ('● Tự chuyển tên: ' + t.list_auto_sec + ' giây') : '○ Tự chuyển tên: TẮT';
+        rcEl('rc_n_auto').className = (hasList && t.list_auto) ? 'on' : '';
         rcEl('rc_n_cap').textContent = hasList ? ('TÊN ' + (t.list_index + 1) + '/' + t.list.length) : 'DANH SÁCH TÊN';
         rcEl('rc_n_name').textContent = hasList ? t.list[t.list_index] : 'Đang tắt (bật ở tab Chữ VJ)';
         rcEl('rc_ef').textContent = t.effect_name;
@@ -2598,7 +2741,7 @@ class WebHandler(BaseHTTPRequestHandler):
         config.update({k: v for k, v in DEFAULT_TEXT_FIELDS.items()
                        if k in ("chase_width", "show_mode", "layout", "title_text", "sub_text",
                                 "title_size_pct", "title_color", "list_enabled", "text_list", "list_index",
-                                "wedding_lines")})
+                                "wedding_lines", "list_auto", "list_auto_sec")})
         try:
             if os.path.exists(JSON_FILE):
                 with open(JSON_FILE, "r", encoding="utf-8") as f: config.update(json.load(f))
@@ -2653,9 +2796,12 @@ class WebHandler(BaseHTTPRequestHandler):
         html = html.replace("___VAL_WEDDING___", html_escape(json.dumps(
             sanitize_wedding_lines(config.get('wedding_lines')), ensure_ascii=False)))
         html = html.replace("___VAL_TITLE_TEXT___", html_escape(config.get('title_text', '')))
-        html = html.replace("___VAL_SUB_TEXT___", html_escape(config.get('sub_text', '')))
-        html = html.replace("___VAL_TITLE_PCT___", str(safe_int(config.get('title_size_pct', 45), 45, lo=20, hi=100)))
-        html = html.replace("___VAL_TITLE_COLOR___", config.get('title_color', '#ffffff') if HEX_COLOR_RE.match(str(config.get('title_color', ''))) else '#ffffff')
+        html = html.replace("___VAL_TITLE_ROWS___", html_escape(json.dumps(sanitize_title_rows(config.get('title_rows'), config), ensure_ascii=False)))
+        html = html.replace("___TN_EFFECTS___", json.dumps([[e, TEXT_EFFECT_NAMES.get(e, e)] for e in TEXT_EFFECTS], ensure_ascii=False))
+        _la = config.get('list_auto') == 'on'
+        html = html.replace("___LIST_AUTO_ON___", "selected" if _la else "").replace("___LIST_AUTO_OFF___", "" if _la else "selected")
+        html = html.replace("___LA_MIN___", str(LIST_AUTO_MIN)).replace("___LA_MAX___", str(LIST_AUTO_MAX))
+        html = html.replace("___VAL_LIST_AUTO_SEC___", str(safe_int(config.get('list_auto_sec', 8), 8, lo=LIST_AUTO_MIN, hi=LIST_AUTO_MAX)))
         html = html.replace("___LIST_ON___", "selected" if config.get('list_enabled') == 'on' else "")
         html = html.replace("___LIST_OFF___", "" if config.get('list_enabled') == 'on' else "selected")
         html = html.replace("___LIST_BOX_DISPLAY___", "block" if config.get('list_enabled') == 'on' else "none")
@@ -2973,9 +3119,9 @@ class WebHandler(BaseHTTPRequestHandler):
             "layout": parsed.get('layout', ['single'])[0] if parsed.get('layout', ['single'])[0] in ("title_name", "wedding") else "single",
             "wedding_lines": sanitize_wedding_lines(parsed['wedding_lines'][0][:20000]) if 'wedding_lines' in parsed else None,
             "title_text": parsed.get('title_text', [''])[0][:80],
-            "sub_text": parsed.get('sub_text', [''])[0][:80],
-            "title_size_pct": safe_int(parsed.get('title_size_pct', ['45'])[0], 45, lo=20, hi=100),
-            "title_color": parsed.get('title_color', ['#ffffff'])[0] if HEX_COLOR_RE.match(parsed.get('title_color', ['#ffffff'])[0]) else "#ffffff",
+            "title_rows": parsed['title_rows'][0][:8000] if 'title_rows' in parsed else None,
+            "list_auto": None if 'list_auto' not in parsed else ("on" if parsed['list_auto'][0] == "on" else "off"),
+            "list_auto_sec": None if 'list_auto_sec' not in parsed else safe_int(parsed['list_auto_sec'][0], 8, lo=LIST_AUTO_MIN, hi=LIST_AUTO_MAX),
             "list_enabled": "on" if parsed.get('list_enabled', ['off'])[0] == "on" else "off",
             "text_list": "\n".join(parse_text_list(parsed.get('text_list', [''])[0][:8000])),
         }
@@ -2990,6 +3136,16 @@ class WebHandler(BaseHTTPRequestHandler):
             data["wedding_lines"] = sanitize_wedding_lines(old_cfg.get("wedding_lines"))
         if isinstance(old_cfg.get("touch_cal"), dict):
             data["touch_cal"] = old_cfg["touch_cal"]  # căn cảm ứng chỉ đặt từ màn cảm ứng
+        # Các ô cũ của bố cục Tiêu đề + tên (dòng phụ, % cỡ, màu) không còn trên form: giữ nguyên bản
+        # đang lưu, chúng chỉ còn dùng làm mặc định cho 2 hàng khi chưa chỉnh lần nào.
+        for k in ("sub_text", "title_size_pct", "title_color"):
+            if k in parsed: data[k] = parsed[k][0][:80]
+            elif k in old_cfg: data[k] = old_cfg[k]
+        data["title_rows"] = sanitize_title_rows(data["title_rows"] if data["title_rows"] is not None
+                                                 else old_cfg.get("title_rows"), data)
+        if data["list_auto"] is None: data["list_auto"] = "on" if old_cfg.get("list_auto") == "on" else "off"
+        if data["list_auto_sec"] is None:
+            data["list_auto_sec"] = safe_int(old_cfg.get("list_auto_sec", 8), 8, lo=LIST_AUTO_MIN, hi=LIST_AUTO_MAX)
         n_items = len(parse_text_list(data["text_list"]))
         data["list_index"] = safe_int(old_cfg.get("list_index", 0), 0, lo=0, hi=max(0, n_items - 1))
         compose_text_fields(data)
@@ -3379,7 +3535,7 @@ REMOTE_STATE_BOX = [{"ready": False}]
 REMOTE_COMMANDS = {"category", "prev", "next", "pause", "stop", "play", "seek", "loop", "scale", "mode",
                    "volume", "usb", "text_onoff", "text_mode", "text_in", "text_out", "text_prev",
                    "text_next", "text_ef-", "text_ef+", "text_bd-", "text_bd+", "text_bs-", "text_bs+",
-                   "text_sp-", "text_sp+"}
+                   "text_sp-", "text_sp+", "text_auto"}
 
 def start_web_server():
     # Nhiều luồng: trang điều khiển hỏi trạng thái mỗi giây vẫn chạy khi đang tải video lên.
@@ -3551,6 +3707,8 @@ class HMIApp:
         self.root.after(500, self.update_info_loop)
         self.root.after(1000, self.auto_start)
         self.root.after(300, self.remote_pump)
+        self._la_idx, self._la_t = -1, time.monotonic()
+        self.root.after(1000, self.list_auto_loop)
 
     # ------------------------------------------------------------------ dựng giao diện
     def _btn(self, parent, text, bg, command, fg=HMI_TEXT, size=11, **kw):
@@ -3768,6 +3926,8 @@ class HMIApp:
         self.list_enabled = cfg.get("list_enabled") == "on"
         self.list_items = parse_text_list(cfg.get("text_list", ""))
         self.list_index = safe_int(cfg.get("list_index", 0), 0, lo=0, hi=max(0, len(self.list_items) - 1))
+        self.list_auto = cfg.get("list_auto") == "on"
+        self.list_auto_sec = safe_int(cfg.get("list_auto_sec", 8), 8, lo=LIST_AUTO_MIN, hi=LIST_AUTO_MAX)
 
     def write_text_fields(self, updates, recompose=False):
         try:
@@ -3795,10 +3955,12 @@ class HMIApp:
         r3 = self._row(pop, 50)
         b_prev = self._btn(r3, "◀ LÙI", HMI_BLUE, lambda: act("prev"), size=12, width=6)
         b_prev.pack(side=tk.LEFT, fill=tk.Y, padx=2)
-        lbl_name = tk.Label(r3, font=(HMI_FONT, 11, "bold"), bg=HMI_PANEL, fg=HMI_TEXT, wraplength=250, justify=tk.CENTER)
+        lbl_name = tk.Label(r3, font=(HMI_FONT, 11, "bold"), bg=HMI_PANEL, fg=HMI_TEXT, wraplength=190, justify=tk.CENTER)
         lbl_name.pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=2)
         b_next = self._btn(r3, "TIẾP ▶", HMI_BLUE, lambda: act("next"), size=12, width=6)
-        b_next.pack(side=tk.LEFT, fill=tk.Y, padx=2)
+        b_next.pack(side=tk.RIGHT, fill=tk.Y, padx=2)
+        b_auto = self._btn(r3, "", HMI_CARD, lambda: act("auto"), size=9, width=5)  # tự chuyển tên bật/tắt
+        b_auto.pack(side=tk.RIGHT, fill=tk.Y, padx=2)
 
         # Hiệu ứng ◀ ▶ (bên trái) + khoảng cách chữ − + (bên phải)
         r4 = self._row(pop, 46)
@@ -3861,6 +4023,11 @@ class HMIApp:
                 lbl_name.config(text="Danh sách tên đang tắt\n(bật và nhập tên trên web)", fg=HMI_MUTED)
             b_prev.config(state=lst, bg=HMI_BLUE if lst == tk.NORMAL else HMI_PANEL)
             b_next.config(state=lst, bg=HMI_BLUE if lst == tk.NORMAL else HMI_PANEL)
+            b_auto.config(state=lst)
+            auto_on = self.list_auto and lst == tk.NORMAL
+            self._set_btn(b_auto, text=f"AUTO\n{self.list_auto_sec}s" if auto_on else "AUTO\nTẮT",
+                          bg=HMI_GREEN if auto_on else (HMI_CARD if lst == tk.NORMAL else HMI_PANEL),
+                          fg="white" if auto_on else HMI_MUTED)
             for lbl, txt in ((lbl_ef, TEXT_EFFECT_NAMES.get(self.text_effect, self.text_effect)),
                              (lbl_bd, BORDER_NAMES.get(self.text_border, self.text_border))):
                 lbl.config(text=txt, font=(HMI_FONT, 10 if len(txt) <= 11 else 8, "bold"))  # tên dài thu chữ
@@ -3897,6 +4064,10 @@ class HMIApp:
             n = len(self.list_items)
             self.list_index = (self.list_index + (1 if what == "next" else -1)) % n
             self.write_text_fields({"list_index": self.list_index}, recompose=True)
+        elif what == "auto":
+            self.list_auto = not self.list_auto
+            self._la_t = time.monotonic()  # bật lên thì tên đang hiện vẫn đủ thời gian
+            self.write_text_fields({"list_auto": "on" if self.list_auto else "off"})
         elif what in ("ef-", "ef+"):
             i = TEXT_EFFECTS.index(self.text_effect) if self.text_effect in TEXT_EFFECTS else 0
             self.text_effect = TEXT_EFFECTS[(i + (1 if what == "ef+" else -1)) % len(TEXT_EFFECTS)]
@@ -4290,6 +4461,34 @@ class HMIApp:
                 except tk.TclError: self._text_panel_paint = None  # bảng đã đóng
         self.refresh_toggle_buttons()
 
+    def list_auto_loop(self):
+        """Tự chuyển tên: mỗi list_auto_sec giây sang tên kế, hết danh sách quay lại tên đầu.
+        Chỉ chạy khi chữ đang hiện trên LED (bật, không ở trạng thái RA) và danh sách có từ 2 tên.
+        Ai đó bấm TIẾP / LÙI (màn cảm ứng hoặc web) thì đếm lại từ đầu cho tên mới."""
+        try:
+            cfg = load_config()
+            items = parse_text_list(cfg.get("text_list", ""))
+            idx = safe_int(cfg.get("list_index", 0), 0, lo=0, hi=max(0, len(items) - 1))
+            sec = safe_int(cfg.get("list_auto_sec", 8), 8, lo=LIST_AUTO_MIN, hi=LIST_AUTO_MAX)
+            on = (cfg.get("list_auto") == "on" and cfg.get("list_enabled") == "on" and len(items) > 1
+                  and cfg.get("text_enabled") == "on" and cfg.get("layout") != "wedding"
+                  and not (cfg.get("show_mode") == "manual" and cfg.get("text_live") == "out"))
+            now = time.monotonic()
+            if not on or idx != self._la_idx:
+                self._la_idx, self._la_t = idx, now  # đang tắt hoặc có người vừa đổi tên: đếm lại
+            elif now - self._la_t >= sec:
+                idx = (idx + 1) % len(items)
+                save_config_fields({"list_index": idx}, recompose=True, persist=False)
+                self._la_idx, self._la_t = idx, now
+                self.list_items, self.list_index = items, idx
+                paint = getattr(self, "_text_panel_paint", None)
+                if paint is not None:
+                    try: paint()
+                    except tk.TclError: self._text_panel_paint = None
+        except Exception as e:
+            logging.error(f"Loi tu chuyen ten: {e}")
+        self.root.after(1000, self.list_auto_loop)
+
     def publish_remote_state(self):
         sel = self.listbox.curselection()
         files = [os.path.basename(v) for v in self.current_videos_list[:500]]
@@ -4317,6 +4516,7 @@ class HMIApp:
                 "letter_spacing": self.text_letter_spacing,
                 "list_enabled": self.list_enabled, "list": self.list_items[:MAX_LIST_ITEMS],
                 "list_index": self.list_index,
+                "list_auto": self.list_auto, "list_auto_sec": self.list_auto_sec,
             },
         }
 

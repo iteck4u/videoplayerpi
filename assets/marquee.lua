@@ -376,6 +376,8 @@ end
 local blink_state = true
 local last_change_time = 0
 local scroll_start_time = 0
+-- Mốc hiệu ứng riêng từng hàng của bố cục Tiêu đề + tên (xem draw_rows).
+local row_state = {}
 
 local function update_screen_size()
     local dim = mp.get_property_native("osd-dimensions")
@@ -868,77 +870,28 @@ function check_file_impl()
     data.color_cycle_seconds = math.max(3, math.min(120, data.color_cycle_seconds))
     -- Giới hạn tốc độ nhấp nháy để tránh strobe khó chịu ở speed cao (>= ~4Hz đủ nhanh, không cần strobe 20Hz)
     data.speed = math.max(1, math.min(10, data.speed or 5))
-end
-
-function draw_marquee()
-    local ok, err = pcall(draw_marquee_impl)
-    if not ok then mp.msg.error("VJ Text draw_marquee loi: " .. tostring(err)) end
-end
-
-function draw_marquee_impl()
-    -- Công tắc bật/tắt chữ VJ từ web — mặc định "off" (không hiện gì), người dùng phải chủ
-    -- động bật thì mới hiển thị. Kiểm tra sớm nhất, trước mọi tính toán khác, để tiết kiệm
-    -- CPU khi tắt (không tính toán hiệu ứng/vị trí vô ích).
-    if data.text_enabled ~= "on" then
-        render_standby_footer()
-        return
-    end
-
-    if not data.ass or data.ass == "" then
-        render_standby_footer()
-        return
-    end
-
-    -- Debug chẩn đoán: in ra 1 lần mỗi ~3 giây (không phải mỗi frame -> không làm ngập log)
-    -- các con số THỰC TẾ script đang dùng để vẽ, để xác định chữ có bị vẽ ra ngoài vùng
-    -- hiển thị thật hay không (nghi vấn chính khi không có lỗi Lua nào nhưng chữ vẫn không hiện).
-    _debug_tick = (_debug_tick or 0) + 1
-    if _debug_tick % 180 == 1 then
-        mp.msg.info(string.format(
-            "VJ Text debug: screen=%dx%d effect=%s pos_v=%s pos_h=%s margin=%d ass_len=%d",
-            screen_w, screen_h, tostring(data.effect), tostring(data.pos_v), tostring(data.pos_h),
-            data.pos_margin or -1, #(data.ass or "")))
-    end
-
-    local box_x1, box_y1, box_x2, box_y2 = get_text_box()
-    local an = an_code(data.pos_v, data.pos_h)
-    local base_x, base_y
-    if data.pos_mode == "custom" then
-        -- Toạ độ tuỳ chỉnh: dùng thẳng điểm người dùng đặt (theo khung 1920x1080), bỏ qua
-        -- việc tính neo trong vùng. pos_v/pos_h vẫn quyết định \an (điểm nào của chữ áp vào
-        -- toạ độ này — góc trên-trái, giữa, dưới-phải...), chỉ có "Lề" là không áp dụng nữa.
-        base_x = tonumber(data.text_pos_x) or box_x1
-        base_y = tonumber(data.text_pos_y) or box_y1
+    -- Hàng nào đổi chữ / đổi hiệu ứng thì chạy lại hiệu ứng của riêng hàng đó.
+    if type(data.rows) == "table" then
+        local t = mp.get_time()
+        for i, r in ipairs(data.rows) do
+            local st = row_state[i]
+            local eff = (type(r.effect) == "string" and r.effect ~= "") and r.effect or data.effect
+            if not st then
+                st = { lct = t, sst = t }; row_state[i] = st
+            elseif st.ass ~= r.ass or st.eff ~= eff then
+                st.lct, st.sst = t, t
+            end
+            st.ass, st.eff = r.ass, eff
+        end
+        for i = #data.rows + 1, #row_state do row_state[i] = nil end
     else
-        base_x = anchor_x(data.pos_h, data.pos_margin, box_x1, box_x2)
-        base_y = anchor_y(data.pos_v, data.pos_margin, box_y1, box_y2)
+        row_state = {}
     end
+end
 
-    if _debug_tick % 180 == 1 then
-        mp.msg.info(string.format("VJ Text debug: an=%d base_x=%.0f base_y=%.0f pos_mode=%s box=%.0f,%.0f-%.0f,%.0f", an, base_x, base_y, tostring(data.pos_mode), box_x1, box_y1, box_x2, box_y2))
-    end
-
-    local now = mp.get_time()
-    local vis, rise = live_visibility(now)
-    if vis <= 0 then
-        render_standby_footer()
-        return
-    end
-    base_y = base_y + rise
-
-    -- Hiệu ứng nặng (vẽ lại từng chữ / đổi cỡ mỗi khung) chỉ vẽ 30 lần/giây: video ra LED thường
-    -- 25–30 hình/giây nên mắt không thấy khác, Pi đỡ CPU cho phần cắt/co giãn video.
-    -- Cuộn chữ giữ nhịp đầy đủ để chạy mượt.
-    local eff = data.effect
-    if eff == "char_pop" or eff == "zoom" or eff == "bounce" or eff == "shake" or eff == "breathe"
-            or eff == "sweep" or eff == "split_reveal" or eff == "flip" or eff == "glitch"
-            or eff == "tracking_in" or eff == "stamp" or eff == "word_pop" or eff == "grow_up" then
-        if now - last_heavy_draw < 0.028 then return end  -- timer 16ms -> vẽ cách 1 nhịp ≈ 30/giây
-        last_heavy_draw = now
-    end
-
-    local ass = assdraw.ass_new()
-    ass:new_event()
+-- Vẽ chữ theo hiệu ứng của `data` vào `ass` (đã new_event). Tách riêng để bố cục nhiều hàng
+-- (Tiêu đề + tên) vẽ mỗi hàng 1 lần với hiệu ứng riêng của hàng đó.
+local function render_effect(ass, an, base_x, base_y, box_x1, box_y1, box_x2, box_y2, vis, now)
     local text_hue = nil
     local text_bgr = nil
     local color_frame = math.floor(mp.get_time() * 10)
@@ -987,8 +940,7 @@ function draw_marquee_impl()
         local elapsed = mp.get_time() - last_change_time
         blink_state = (math.floor(elapsed / period) % 2 == 0)
         if not blink_state then
-            set_osd_ass_if_changed("")
-            return
+            return  -- nửa chu kỳ tắt: không vẽ gì
         end
         ass:pos(base_x, base_y)
         ass:append(string.format("{\\an%d%s}", an, scale_tag()) .. inject_fade(apply_border_style(data.ass, outline_bgr, text_bgr)))
@@ -1356,6 +1308,149 @@ function draw_marquee_impl()
         ass:pos(base_x, base_y)
         ass:append(string.format("{\\an%d%s}", an, scale_tag()) .. inject_fade(apply_border_style(data.ass, outline_bgr, text_bgr)))
     end
+end
+
+local HEAVY_EFFECTS = { char_pop = true, zoom = true, bounce = true, shake = true, breathe = true,
+    sweep = true, split_reveal = true, flip = true, glitch = true, tracking_in = true, stamp = true,
+    word_pop = true, grow_up = true }
+-- Hiệu ứng tự xử lý mờ VÀO/RA từng chữ (không chèn \alpha chung).
+local OWN_FADE = { chase = true, decode = true, char_pop = true, word_pop = true, grow_up = true }
+
+local function row_effect(r, base)
+    local e = r.effect
+    if type(e) ~= "string" or e == "" then e = base.effect end
+    return e
+end
+
+-- Bố cục Tiêu đề + tên: data.rows = mỗi hàng {ass, text_lines, display_text, fs, sy, ox, oy, effect,
+-- color, font}. Hàng xếp chồng quanh điểm neo chung (vị trí ở phần Kiểu chữ), cao mỗi hàng ước theo
+-- cỡ chữ (không đo chữ thật -> đổi tên không làm hàng nhảy), rồi cộng độ dời riêng của hàng. Mỗi hàng
+-- giữ mốc thời gian hiệu ứng riêng: đổi tên chỉ chạy lại hiệu ứng hàng tên, tiêu đề không bị giật.
+local function draw_rows(an, base_x, base_y, box_x1, box_y1, box_x2, box_y2, vis, now)
+    local base = data
+    local rows = base.rows
+    local heavy = false
+    for _, r in ipairs(rows) do if HEAVY_EFFECTS[row_effect(r, base)] then heavy = true end end
+    if heavy then
+        if now - last_heavy_draw < 0.028 then return end
+        last_heavy_draw = now
+    end
+    local _, sy0 = scale_values()
+    local hs, total = {}, 0
+    for i, r in ipairs(rows) do
+        hs[i] = (tonumber(r.fs) or 80) * (tonumber(r.sy) or 100) / 100 * sy0 / 100 * 1.2
+        total = total + hs[i]
+    end
+    local vpart = math.floor((an - 1) / 3)          -- 0 = neo dưới, 1 = giữa, 2 = trên
+    local top = (vpart == 2) and base_y or ((vpart == 1) and (base_y - total / 2) or (base_y - total))
+    local row_an = 3 + ((an - 1) % 3 + 1)            -- giữ trái/giữa/phải, căn giữa theo chiều dọc
+    local out, y = {}, top
+    for i, r in ipairs(rows) do
+        local st = row_state[i]
+        if not st then st = { lct = now, sst = now }; row_state[i] = st end
+        last_change_time, scroll_start_time = st.lct, st.sst
+        wave_cache_key, wave_cache = st.wck, st.wc
+        data = setmetatable({ ass = r.ass, text_lines = r.text_lines, display_text = r.display_text,
+            text_raw = r.display_text, effect = row_effect(r, base), color = r.color or base.color,
+            size = r.fs, font = r.font or base.font, pos_v = "middle", rows = false }, { __index = base })
+        local a = assdraw.ass_new()
+        a:new_event()
+        local ok, err = pcall(render_effect, a, row_an, base_x + (tonumber(r.ox) or 0),
+            y + hs[i] / 2 + (tonumber(r.oy) or 0), box_x1, box_y1, box_x2, box_y2, vis, now)
+        st.wck, st.wc = wave_cache_key, wave_cache
+        local t = a.text
+        if not ok then
+            mp.msg.error("VJ Text hang " .. i .. " loi: " .. tostring(err))
+            t = ""
+        elseif vis < 1 and not OWN_FADE[data.effect] then
+            t = t:gsub("({\\pos%([^)]*%)})", "%1" .. string.format("{\\alpha&H%02X&}", mix_alpha(0, vis)))
+        end
+        data = base
+        if t ~= "" then out[#out + 1] = t end
+        y = y + hs[i]
+    end
+    data = base
+    local f = assdraw.ass_new()
+    if is_standby_background() then append_standby_footer(f) end
+    if f.text ~= "" then out[#out + 1] = f.text end
+    set_osd_ass_if_changed(table.concat(out, "\n"))
+end
+
+function draw_marquee()
+    local ok, err = pcall(draw_marquee_impl)
+    if not ok then mp.msg.error("VJ Text draw_marquee loi: " .. tostring(err)) end
+end
+
+function draw_marquee_impl()
+    -- Công tắc bật/tắt chữ VJ từ web — mặc định "off" (không hiện gì), người dùng phải chủ
+    -- động bật thì mới hiển thị. Kiểm tra sớm nhất, trước mọi tính toán khác, để tiết kiệm
+    -- CPU khi tắt (không tính toán hiệu ứng/vị trí vô ích).
+    if data.text_enabled ~= "on" then
+        render_standby_footer()
+        return
+    end
+
+    if not data.ass or data.ass == "" then
+        render_standby_footer()
+        return
+    end
+
+    -- Debug chẩn đoán: in ra 1 lần mỗi ~3 giây (không phải mỗi frame -> không làm ngập log)
+    -- các con số THỰC TẾ script đang dùng để vẽ, để xác định chữ có bị vẽ ra ngoài vùng
+    -- hiển thị thật hay không (nghi vấn chính khi không có lỗi Lua nào nhưng chữ vẫn không hiện).
+    _debug_tick = (_debug_tick or 0) + 1
+    if _debug_tick % 180 == 1 then
+        mp.msg.info(string.format(
+            "VJ Text debug: screen=%dx%d effect=%s pos_v=%s pos_h=%s margin=%d ass_len=%d",
+            screen_w, screen_h, tostring(data.effect), tostring(data.pos_v), tostring(data.pos_h),
+            data.pos_margin or -1, #(data.ass or "")))
+    end
+
+    local box_x1, box_y1, box_x2, box_y2 = get_text_box()
+    local an = an_code(data.pos_v, data.pos_h)
+    local base_x, base_y
+    if data.pos_mode == "custom" then
+        -- Toạ độ tuỳ chỉnh: dùng thẳng điểm người dùng đặt (theo khung 1920x1080), bỏ qua
+        -- việc tính neo trong vùng. pos_v/pos_h vẫn quyết định \an (điểm nào của chữ áp vào
+        -- toạ độ này — góc trên-trái, giữa, dưới-phải...), chỉ có "Lề" là không áp dụng nữa.
+        base_x = tonumber(data.text_pos_x) or box_x1
+        base_y = tonumber(data.text_pos_y) or box_y1
+    else
+        base_x = anchor_x(data.pos_h, data.pos_margin, box_x1, box_x2)
+        base_y = anchor_y(data.pos_v, data.pos_margin, box_y1, box_y2)
+    end
+
+    if _debug_tick % 180 == 1 then
+        mp.msg.info(string.format("VJ Text debug: an=%d base_x=%.0f base_y=%.0f pos_mode=%s box=%.0f,%.0f-%.0f,%.0f", an, base_x, base_y, tostring(data.pos_mode), box_x1, box_y1, box_x2, box_y2))
+    end
+
+    local now = mp.get_time()
+    local vis, rise = live_visibility(now)
+    if vis <= 0 then
+        render_standby_footer()
+        return
+    end
+    base_y = base_y + rise
+
+    -- Hiệu ứng nặng (vẽ lại từng chữ / đổi cỡ mỗi khung) chỉ vẽ 30 lần/giây: video ra LED thường
+    -- 25–30 hình/giây nên mắt không thấy khác, Pi đỡ CPU cho phần cắt/co giãn video.
+    -- Cuộn chữ giữ nhịp đầy đủ để chạy mượt.
+    if type(data.rows) == "table" and #data.rows > 0 then
+        draw_rows(an, base_x, base_y, box_x1, box_y1, box_x2, box_y2, vis, now)
+        return
+    end
+
+    local eff = data.effect
+    if eff == "char_pop" or eff == "zoom" or eff == "bounce" or eff == "shake" or eff == "breathe"
+            or eff == "sweep" or eff == "split_reveal" or eff == "flip" or eff == "glitch"
+            or eff == "tracking_in" or eff == "stamp" or eff == "word_pop" or eff == "grow_up" then
+        if now - last_heavy_draw < 0.028 then return end  -- timer 16ms -> vẽ cách 1 nhịp ≈ 30/giây
+        last_heavy_draw = now
+    end
+
+    local ass = assdraw.ass_new()
+    ass:new_event()
+    render_effect(ass, an, base_x, base_y, box_x1, box_y1, box_x2, box_y2, vis, now)
 
     if _debug_tick % 180 == 1 then
         mp.msg.info("VJ Text debug: goi mp.set_osd_ass voi do dai text=" .. #ass.text)
