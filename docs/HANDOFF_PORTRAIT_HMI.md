@@ -173,6 +173,8 @@ khoảng 1/3 giữa là hình -> LED không full. PIP bị y hệt (khung bị b
 - `compose_text_lines` giờ trả `(chữ, cỡ px, màu, phông)`; bố cục cũ vẫn tính cỡ từ % như trước. Khi có dòng chọn phông riêng, `ass` ghi `\fn` cho từng dòng và `text_lines` có thêm `fn`.
 - `marquee.lua`: `line_font_tag()` thêm `\fn` vào đầu mỗi dòng cho các hiệu ứng vẽ từng chữ (chase, giải mã, lượn sóng, từng từ bật, chữ mọc...). Lượn sóng đo chữ theo đúng phông của dòng.
 - Hiệu ứng, viền, khoảng cách chữ, vị trí, tự bù rộng vẫn dùng chung phần Kiểu chữ.
+- Xếp ngang: mỗi dòng (trừ dòng đầu) có ô "Cùng hàng với dòng trên" (`join`). Python nối bằng `\h` thay `\N`, `text_lines` có `j = true`; Lua `build_char_event` nối bằng `\h`, `wave_layout` gom các đoạn cùng hàng (`lines[r].segs`) và đo vị trí chữ trên cả hàng.
+- Mặc định các dòng để trống chữ (tránh bật nhầm tên đám trước), web hiện gợi ý mờ: Lễ Thành Hôn / Tên chú rể / ღ / Tên cô dâu / Ngày cưới; tên chú rể, tim, tên cô dâu mặc định cùng 1 hàng. Nút "Xoá chữ, giữ kiểu" xoá chữ mọi dòng, giữ phông/cỡ/màu.
 
 ## 3. Cách kiểm tra trên Pi + LED
 
@@ -201,7 +203,7 @@ khoảng 1/3 giữa là hình -> LED không full. PIP bị y hệt (khung bị b
 15. Chữ VJ: thử 6 hiệu ứng mới và cỡ viền − + (HMI và web), mỗi cái bấm FPS/CPU khi đang phát
 16. Khoảng cách chữ − + (HMI, web) và 4 kiểu typo mới; với `word_pop` / `grow_up` xem CPU khi tên dài
 17. Lượn sóng: chữ phải xếp giống hệt chữ tĩnh (thử cả bố cục tiêu đề + tên); xem `mpv --version` (cần 0.33 trở lên để đo chữ thật)
-18. Phông cưới: chọn bố cục, đổi phông/cỡ/màu từng dòng, thêm/xoá/đổi chỗ dòng, Lưu; xem LED với Đứng yên, Lượn sóng, Từng từ bật. Phông phải có trên Pi (danh sách phông của web), không có thì libass tự thay phông khác
+18. Phông cưới: chọn bố cục, đổi phông/cỡ/màu từng dòng, thêm/xoá/đổi chỗ dòng, Lưu; xem LED với Đứng yên, Lượn sóng, Từng từ bật. Phông phải có trên Pi (danh sách phông của web), không có thì libass tự thay phông khác; thử tick "Cùng hàng với dòng trên" và nút "Xoá chữ, giữ kiểu"
     video 1080p; glitch và quét sáng là 2 cái tốn nhất.
 
 ## 4. Chưa xác minh

@@ -561,7 +561,7 @@ local function build_char_event(header, vis, char_fn)
     local parts = {}
     local k, w, in_word = 0, 0, false
     for li, line in ipairs(text_lines()) do
-        if li > 1 then parts[#parts + 1] = "\\N" end
+        if li > 1 then parts[#parts + 1] = line.j and "\\h" or "\\N" end
         in_word = false
         local ctag = "\\c" .. ((line.c and line.c ~= "") and line.c or hex_to_ass_bgr(data.color))
         parts[#parts + 1] = "{" .. line_font_tag(line) .. string.format("\\fs%d%s}", tonumber(line.fs) or 80, ctag)
@@ -615,10 +615,13 @@ end
 -- Ước lượng bề ngang chữ (px trên khung 1920) để hiệu ứng quét/mở chạy khớp chữ thật, không
 -- phải quét cả màn hình. Không đo font thật (tốn CPU) — chữ hoa đậm rộng khoảng 0,62 cỡ chữ.
 local function text_span(base_x)
-    local w = 0
-    for _, line in ipairs(text_lines()) do
+    local w, row = 0, 0
+    for li, line in ipairs(text_lines()) do
+        local fs = tonumber(line.fs) or 80
         local n = #utf8_chars(line.t or "")
-        w = math.max(w, n * ((tonumber(line.fs) or 80) * 0.62 + letter_spacing()))
+        if li > 1 and line.j then row = row + fs * 0.3 else row = 0 end  -- dòng cùng hàng cộng nối tiếp
+        row = row + n * (fs * 0.62 + letter_spacing())
+        w = math.max(w, row)
     end
     w = w * (tonumber(data.text_scale_x) or 100) / 100 * text_fit_factor_x()
     if data.pos_h == "left" then return base_x, base_x + w end
@@ -652,31 +655,43 @@ local function wave_layout()
     local header = (data.ass or ""):match("^{[^}]-}") or "{}"
     local pre = "{\\an7\\pos(0,0)" .. scale_tag() .. "}" .. header
     local sx = select(1, scale_values())
+    -- lines[r] = 1 hàng, gồm các đoạn (segs) nằm ngang: dòng "cùng hàng" (j) nối vào hàng trước.
     local lay = { lines = {}, widths = {}, chars = {} }
-    local k = 0
+    local k, r = 0, 0
+    local prefix, est = {}, 0
     for li, line in ipairs(text_lines()) do
         local fs = tonumber(line.fs) or 80
         local head = "{" .. line_font_tag(line) .. string.format("\\fs%d\\c%s}", fs,
             (line.c and line.c ~= "") and line.c or hex_to_ass_bgr(data.color))
-        lay.lines[li] = { head = head }
         local step = fs * 0.62 * sx / 100 + letter_spacing()
-        local prefix, n = {}, 0
+        if li == 1 or not line.j then
+            if r > 0 then lay.widths[r] = ink_right(pre .. table.concat(prefix)) or est end
+            r = r + 1
+            lay.lines[r] = { segs = {} }
+            prefix, est = {}, 0
+        else
+            prefix[#prefix + 1] = "\\h"
+            est = est + step * 0.5
+        end
+        local row = lay.lines[r]
+        row.segs[#row.segs + 1] = head
+        local sidx = #row.segs
+        prefix[#prefix + 1] = head
         for _, ch in ipairs(utf8_chars(line.t or "")) do
             local a = ass_char(ch)
             prefix[#prefix + 1] = a
-            n = n + 1
             if ch ~= " " then
                 k = k + 1
                 local x
-                local r1 = ink_right(pre .. head .. table.concat(prefix))
+                local r1 = ink_right(pre .. table.concat(prefix))
                 local r2 = r1 and ink_right(pre .. head .. a)
-                if r1 and r2 then x = r1 - r2 else x = (n - 1) * step end
-                lay.chars[#lay.chars + 1] = { line = li, ch = a, x = x, k = k }
+                if r1 and r2 then x = r1 - r2 else x = est end
+                lay.chars[#lay.chars + 1] = { line = r, seg = sidx, ch = a, x = x, k = k }
             end
+            est = est + step
         end
-        local w = ink_right(pre .. head .. table.concat(prefix))
-        lay.widths[li] = w or n * step
     end
+    if r > 0 then lay.widths[r] = ink_right(pre .. table.concat(prefix)) or est end
     wave_cache_key, wave_cache = key, lay
     return lay
 end
@@ -883,11 +898,19 @@ function draw_marquee_impl()
             if col == 1 then x0 = base_x - lw / 2 elseif col == 2 then x0 = base_x - lw end
             local dy = math.sin(now * data.speed * 2 + c.k * 0.5) * amp
             dy = math.floor(dy / 2 + 0.5) * 2
+            -- Hàng của chữ: chữ đó + khoảng trắng giữ chỗ theo phông/cỡ các đoạn khác trong hàng
+            -- (để hàng cao đúng như chữ tĩnh); các hàng khác chỉ có khoảng trắng giữ chỗ.
             local body = {}
             for li, ln in ipairs(lay.lines) do
                 if li > 1 then body[#body + 1] = "\\N" end
-                body[#body + 1] = ln.head
-                body[#body + 1] = (li == c.line) and c.ch or "\\h"
+                if li == c.line then
+                    body[#body + 1] = ln.segs[c.seg] .. c.ch
+                    for si, sh in ipairs(ln.segs) do
+                        if si ~= c.seg then body[#body + 1] = sh .. "\\h" end
+                    end
+                else
+                    for _, sh in ipairs(ln.segs) do body[#body + 1] = sh .. "\\h" end
+                end
             end
             local line = header .. table.concat(body)
             if text_bgr then line = line:gsub("\\c" .. hex_to_ass_bgr(data.color), "\\c" .. text_bgr) end
