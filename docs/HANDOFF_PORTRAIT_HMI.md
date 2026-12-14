@@ -166,6 +166,14 @@ khoảng 1/3 giữa là hình -> LED không full. PIP bị y hệt (khung bị b
   Bản thử vẽ nguyên dòng cho mỗi chữ thì đúng nhưng tốn gấp đôi CPU nên bỏ.
 - mpv quá cũ không có `compute_bounds` thì tự quay về ước lượng 0,62 × cỡ (vẫn căn giữa đúng).
 
+### Bố cục Phông cưới (mỗi dòng chỉnh riêng)
+- Web > Nội dung > Bố cục: thêm "Phông cưới (từng dòng chỉnh riêng)". Chọn vào thì ẩn ô Nội dung chữ, hiện danh sách dòng.
+- Mỗi dòng: chữ, phông (hoặc "Theo phông chung"), cỡ chữ px (−/+ bước 5, 10–300), màu; nút ↑ ↓ đổi chỗ, ✕ xoá, "+ Thêm dòng" (tối đa 8). Dòng trống bị bỏ qua.
+- Config: `layout = "wedding"`, `wedding_lines = [{t, font, size, color}]` (lọc bởi `sanitize_wedding_lines`). Form web không gửi field này thì giữ bản đang lưu.
+- `compose_text_lines` giờ trả `(chữ, cỡ px, màu, phông)`; bố cục cũ vẫn tính cỡ từ % như trước. Khi có dòng chọn phông riêng, `ass` ghi `\fn` cho từng dòng và `text_lines` có thêm `fn`.
+- `marquee.lua`: `line_font_tag()` thêm `\fn` vào đầu mỗi dòng cho các hiệu ứng vẽ từng chữ (chase, giải mã, lượn sóng, từng từ bật, chữ mọc...). Lượn sóng đo chữ theo đúng phông của dòng.
+- Hiệu ứng, viền, khoảng cách chữ, vị trí, tự bù rộng vẫn dùng chung phần Kiểu chữ.
+
 ## 3. Cách kiểm tra trên Pi + LED
 
 1. `git fetch && git checkout fix/portrait-led-full`, khởi động lại service
@@ -193,6 +201,7 @@ khoảng 1/3 giữa là hình -> LED không full. PIP bị y hệt (khung bị b
 15. Chữ VJ: thử 6 hiệu ứng mới và cỡ viền − + (HMI và web), mỗi cái bấm FPS/CPU khi đang phát
 16. Khoảng cách chữ − + (HMI, web) và 4 kiểu typo mới; với `word_pop` / `grow_up` xem CPU khi tên dài
 17. Lượn sóng: chữ phải xếp giống hệt chữ tĩnh (thử cả bố cục tiêu đề + tên); xem `mpv --version` (cần 0.33 trở lên để đo chữ thật)
+18. Phông cưới: chọn bố cục, đổi phông/cỡ/màu từng dòng, thêm/xoá/đổi chỗ dòng, Lưu; xem LED với Đứng yên, Lượn sóng, Từng từ bật. Phông phải có trên Pi (danh sách phông của web), không có thì libass tự thay phông khác
     video 1080p; glitch và quét sáng là 2 cái tốn nhất.
 
 ## 4. Chưa xác minh

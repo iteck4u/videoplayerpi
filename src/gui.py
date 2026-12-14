@@ -329,19 +329,54 @@ def current_name(cfg):
             return items[idx]
     return str(cfg.get("text_raw", ""))
 
+# Phông cưới: mỗi dòng tự chọn chữ, phông, cỡ (px) và màu. Phông "" = theo phông chung.
+WEDDING_MAX_LINES = 8
+DEFAULT_WEDDING_LINES = [
+    {"t": "Lễ Thành Hôn", "font": "", "size": 60, "color": "#ffffff"},
+    {"t": "Công Tuấn", "font": "", "size": 120, "color": "#ffd34d"},
+    {"t": "ღ", "font": "", "size": 70, "color": "#ff4d6d"},
+    {"t": "Thu Hương", "font": "", "size": 120, "color": "#ffd34d"},
+    {"t": "12.12.2026", "font": "", "size": 50, "color": "#ffffff"},
+]
+
+def clean_font_name(name):
+    return str(name or "").replace("\\", "").replace("{", "").replace("}", "").strip()[:80]
+
+def sanitize_wedding_lines(raw):
+    """Danh sách dòng phông cưới hợp lệ (tối đa 8 dòng) từ list hoặc chuỗi JSON của form web."""
+    if isinstance(raw, str):
+        try: raw = json.loads(raw)
+        except Exception: raw = None
+    if not isinstance(raw, list): return [dict(x) for x in DEFAULT_WEDDING_LINES]
+    out = []
+    for item in raw[:WEDDING_MAX_LINES]:
+        if not isinstance(item, dict): continue
+        color = str(item.get("color", "#ffffff"))
+        out.append({"t": str(item.get("t", ""))[:80].replace("\r", "").replace("\n", " "),
+                    "font": clean_font_name(item.get("font", "")),
+                    "size": safe_int(item.get("size", 80), 80, lo=10, hi=300),
+                    "color": color if HEX_COLOR_RE.match(color) else "#ffffff"})
+    return out
+
 def compose_text_lines(cfg):
-    """[(chữ, % cỡ, màu hex)] theo bố cục đang chọn."""
+    """[(chữ, cỡ px, màu hex, phông hoặc "")] theo bố cục đang chọn."""
     name = current_name(cfg)
     color = cfg.get("color", "#00ffff")
+    size = safe_int(cfg.get("size", 80), 80, lo=10, hi=300)
+    if cfg.get("layout") == "wedding":
+        lines = [(x["t"], x["size"], x["color"], x["font"])
+                 for x in sanitize_wedding_lines(cfg.get("wedding_lines")) if x["t"].strip()]
+        return lines or [(" ", size, color, "")]
     if cfg.get("layout") == "title_name":
         pct = safe_int(cfg.get("title_size_pct", 45), 45, lo=20, hi=100)
+        small = max(8, round(size * pct / 100))
         tcolor = cfg.get("title_color", "#ffffff")
         lines = []
-        if str(cfg.get("title_text", "")).strip(): lines.append((str(cfg["title_text"]).strip(), pct, tcolor))
-        lines.append((name, 100, color))
-        if str(cfg.get("sub_text", "")).strip(): lines.append((str(cfg["sub_text"]).strip(), pct, tcolor))
+        if str(cfg.get("title_text", "")).strip(): lines.append((str(cfg["title_text"]).strip(), small, tcolor, ""))
+        lines.append((name, size, color, ""))
+        if str(cfg.get("sub_text", "")).strip(): lines.append((str(cfg["sub_text"]).strip(), small, tcolor, ""))
         return lines
-    return [(ln, 100, color) for ln in name.replace("\r", "").split("\n")]
+    return [(ln, size, color, "") for ln in name.replace("\r", "").split("\n")]
 
 def compose_text_fields(cfg):
     """Tính lại các field dẫn xuất ("ass", "display_text", "text_lines") từ cấu hình chữ.
@@ -357,22 +392,25 @@ def compose_text_fields(cfg):
     bsize = safe_int(cfg.get("border_size", -1), -1, lo=-1, hi=BORDER_SIZE_MAX)
     bcolor = cfg.get("border_color", "#ff0000")
     lsp = safe_int(cfg.get("letter_spacing", 0), 0, lo=LETTER_SPACING_MIN, hi=LETTER_SPACING_MAX)
-    if len(lines) == 1 and lines[0][1] == 100:
+    if len(lines) == 1 and lines[0][1] == size and not lines[0][3]:
         ass = build_ass_string(font, color, size, border, lines[0][0], bsize, bcolor, lsp)
     else:
         head = build_ass_string(font, color, size, border, "", bsize, bcolor, lsp)
         head = head[:head.index("}") + 1]
         parts = []
-        for txt, pct, col in lines:
+        for txt, fs, col, fn in lines:
             # Mỗi dòng ghi rõ màu (ASS giữ màu dòng trước sang dòng sau). Màu chung của chữ được
-            # marquee.lua thay bằng màu cầu vồng khi bật "cầu vồng tự động".
+            # marquee.lua thay bằng màu cầu vồng khi bật "cầu vồng tự động". Phông riêng của dòng
+            # (phông cưới) ghi \\fn cho dòng đó; dòng không chọn phông ghi lại phông chung.
+            ftag = f"\\fn{fn or font}" if any(x[3] for x in lines) else ""
             ctag = f"\\c{hex_to_ass_color(col, color)}"
-            parts.append(f"{{\\fs{max(8, round(size * pct / 100))}{ctag}}}{ass_escape(txt)}")
+            parts.append(f"{{{ftag}\\fs{fs}{ctag}}}{ass_escape(txt)}")
         ass = head + "\\N".join(parts) + "{\\r}"
     cfg["ass"] = ass
-    cfg["display_text"] = "\n".join(t for t, _, _ in lines)
-    cfg["text_lines"] = [{"t": t, "fs": max(8, round(size * p / 100)), "c": hex_to_ass_color(c, color)}
-                         for t, p, c in lines]
+    cfg["display_text"] = "\n".join(x[0] for x in lines)
+    has_fn = any(x[3] for x in lines)
+    cfg["text_lines"] = [dict({"t": t, "fs": fs, "c": hex_to_ass_color(c, color)}, **({"fn": fn or font} if has_fn else {}))
+                         for t, fs, c, fn in lines]
     return cfg
 
 def save_config_fields(updates, recompose=False):
@@ -638,6 +676,7 @@ DEFAULT_TEXT_FIELDS = {
     "text_auto_fit": "on",
     "chase_width": 2, "show_mode": "always", "text_live": "in",
     "layout": "single", "title_text": "", "sub_text": "", "title_size_pct": 45, "title_color": "#ffffff",
+    "wedding_lines": DEFAULT_WEDDING_LINES,
     "list_enabled": "off", "text_list": "", "list_index": 0,
 }
 
@@ -1183,6 +1222,19 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     .file-empty { padding:18px; border:1px dashed #26324d; border-radius:10px; color:#8b9bb8; text-align:center; }
     @media (max-width:520px) { .file-item { grid-template-columns:36px minmax(0,1fr) auto; gap:8px; padding:8px; } .file-item-icon { width:36px; height:36px; } }
     .stepper { display:flex; gap:6px; align-items:stretch; margin-bottom:14px; }
+    .wd-row { background:#0f1730; border:1px solid #26324d; border-radius:12px; padding:10px; margin-bottom:10px; }
+    .wd-row .wd-top { display:flex; gap:6px; align-items:center; margin-bottom:8px; }
+    .wd-row .wd-top .wd-n { width:26px; height:26px; flex:0 0 26px; border-radius:50%; background:#22d3ee; color:#0b1224; font-weight:900; font-size:13px; display:flex; align-items:center; justify-content:center; }
+    .wd-row .wd-top input { margin:0; flex:1; font-size:17px; }
+    .wd-row .wd-top button { width:40px; flex:0 0 40px; min-height:44px; border:1px solid #26324d; border-radius:10px; background:#18223a; color:#e6edf7; font-size:16px; font-weight:bold; cursor:pointer; }
+    .wd-row .wd-top button.del { color:#fb7185; }
+    .wd-row .wd-grid { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+    .wd-row .wd-grid select, .wd-row .wd-grid input { margin:0; }
+    .wd-row .wd-grid .wd-f { order:1; flex:1 1 0; min-width:0; }
+    .wd-row .wd-grid .wd-c { order:2; flex:0 0 56px; width:56px; }
+    .wd-row .wd-grid .stepper { order:3; flex:1 1 100%; margin:0; }
+    .wd-row .wd-grid .stepper button { width:40px; flex:0 0 40px; }
+    .wd-add { margin:2px 0 14px; background:#0e7490; }
     .stepper input { margin:0; text-align:center; font-size:18px; }
     .stepper button { width:50px; flex:0 0 50px; border:1px solid #26324d; border-radius:10px; background:#18223a; color:#e6edf7; font-size:22px; font-weight:bold; cursor:pointer; }
     .chips { display:flex; gap:8px; flex-wrap:wrap; margin:-4px 0 12px; }
@@ -1348,8 +1400,89 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         }
     });
     
+    // ---- Phông cưới: mỗi dòng tự chọn chữ, phông, cỡ, màu ----
+    const WD_MAX = ___WD_MAX___;
+    function wdFontOptions(sel) {
+        const src = document.querySelector('.font');
+        let h = '<option value="">Theo phông chung</option>';
+        const names = src ? Array.from(src.options).map(o => o.value) : [];
+        if (sel && names.indexOf(sel) < 0) {  // phông đã lưu nhưng không còn trong danh sách: vẫn giữ
+            const v = sel.replace(/"/g, '&quot;').replace(/</g, '&lt;');
+            h += '<option value="' + v + '" selected>' + v + '</option>';
+        }
+        if (src) Array.from(src.options).forEach(o => {
+            const v = o.value.replace(/"/g, '&quot;');
+            h += '<option value="' + v + '"' + (o.value === sel ? ' selected' : '') + '>' + o.textContent + '</option>';
+        });
+        return h;
+    }
+    function wdRead() {
+        return Array.from(document.querySelectorAll('#wd_rows .wd-row')).map(r => ({
+            t: r.querySelector('.wd-t').value,
+            font: r.querySelector('.wd-f').value,
+            size: Math.max(10, Math.min(300, parseInt(r.querySelector('.wd-s').value, 10) || 80)),
+            color: r.querySelector('.wd-c').value
+        }));
+    }
+    function wdRender(lines) {
+        const box = document.getElementById('wd_rows');
+        if (!box) return;
+        box.innerHTML = '';
+        lines.forEach((ln, i) => {
+            const d = document.createElement('div');
+            d.className = 'wd-row';
+            d.innerHTML = '<div class="wd-top"><span class="wd-n">' + (i + 1) + '</span>'
+                + '<input type="text" class="wd-t" maxlength="80" placeholder="Chữ dòng ' + (i + 1) + '">'
+                + '<button type="button" title="Lên" onclick="wdMove(' + i + ',-1)">↑</button>'
+                + '<button type="button" title="Xuống" onclick="wdMove(' + i + ',1)">↓</button>'
+                + '<button type="button" class="del" title="Xoá dòng" onclick="wdDel(' + i + ')">✕</button></div>'
+                + '<div class="wd-grid"><select class="wd-f">' + wdFontOptions(ln.font || '') + '</select>'
+                + '<div class="stepper"><button type="button" onclick="wdStep(' + i + ',-5)">−</button>'
+                + '<input type="number" class="wd-s" min="10" max="300"><button type="button" onclick="wdStep(' + i + ',5)">+</button></div>'
+                + '<input type="color" class="wd-c" title="Màu dòng"></div>';
+            d.querySelector('.wd-t').value = ln.t || '';
+            d.querySelector('.wd-s').value = ln.size || 80;
+            d.querySelector('.wd-c').value = /^#[0-9a-fA-F]{6}$/.test(ln.color || '') ? ln.color : '#ffffff';
+            box.appendChild(d);
+        });
+        const add = document.getElementById('wd_add');
+        if (add) add.style.display = lines.length >= WD_MAX ? 'none' : 'block';
+    }
+    function wdStep(i, delta) {
+        const el = document.querySelectorAll('#wd_rows .wd-s')[i];
+        el.value = Math.max(10, Math.min(300, (parseInt(el.value, 10) || 80) + delta));
+    }
+    function wdMove(i, dir) {
+        const l = wdRead(); const j = i + dir;
+        if (j < 0 || j >= l.length) return;
+        [l[i], l[j]] = [l[j], l[i]]; wdRender(l);
+    }
+    function wdDel(i) { const l = wdRead(); l.splice(i, 1); wdRender(l); }
+    function wdAdd() {
+        const l = wdRead();
+        if (l.length >= WD_MAX) return;
+        const last = l[l.length - 1] || {font: '', size: 80, color: '#ffffff'};
+        l.push({t: '', font: last.font, size: last.size, color: last.color});
+        wdRender(l);
+        const ts = document.querySelectorAll('#wd_rows .wd-t'); if (ts.length) ts[ts.length - 1].focus();
+    }
+    function wdInit() {
+        let l = [];
+        try { l = JSON.parse(document.getElementById('wedding_lines').value || '[]'); } catch (e) { l = []; }
+        if (!Array.isArray(l)) l = [];
+        wdRender(l);
+    }
+    function layoutChanged() {
+        const v = document.getElementById('layout').value;
+        document.getElementById('layout_box').style.display = v === 'title_name' ? 'block' : 'none';
+        document.getElementById('wedding_box').style.display = v === 'wedding' ? 'block' : 'none';
+        document.getElementById('text_main_box').style.display = v === 'wedding' ? 'none' : 'block';
+    }
+    window.addEventListener('DOMContentLoaded', wdInit);
+
     function saveData() {
         constrainMappingGeometry();
+        if (document.getElementById('wd_rows')) document.getElementById('wedding_lines').value = JSON.stringify(wdRead());
         document.getElementById('post_mode').value = document.getElementById('video_mode').value;
         ['w', 'h', 'x', 'y'].forEach(k => document.getElementById('post_'+k).value = document.getElementById('map_'+k).value);
         document.getElementById('post_scale_mode').value = document.getElementById('scale_mode').value;
@@ -1376,7 +1509,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         document.getElementById('post_text_scale_x').value = document.getElementById('text_scale_x').value;
         document.getElementById('post_text_auto_fit').value = document.getElementById('text_auto_fit').value;
         ['chase_width', 'show_mode', 'layout', 'title_text', 'sub_text', 'title_size_pct', 'title_color',
-         'list_enabled', 'text_list', 'border_size', 'border_color', 'letter_spacing'].forEach(k => document.getElementById('post_' + k).value = document.getElementById(k).value);
+         'list_enabled', 'text_list', 'border_size', 'border_color', 'letter_spacing', 'wedding_lines'].forEach(k => document.getElementById('post_' + k).value = document.getElementById(k).value);
         document.getElementById('post_text_scale_y').value = document.getElementById('text_scale_y').value;
         document.getElementById('post_pos_mode').value = document.getElementById('pos_mode').value;
         document.getElementById('post_text_pos_x').value = document.getElementById('text_pos_x').value;
@@ -1724,14 +1857,17 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             <div class="card">
                 <div class="card-head"><span class="num">2</span><div><h3>Nội dung</h3><p>Chữ chính, bố cục nhiều dòng, danh sách tên</p></div></div>
                 <div class="card-body">
+                    <div id="text_main_box" style="display:___TEXT_MAIN_DISPLAY___;">
                     <label>Nội dung chữ</label>
                     <input type="text" class="text" value="___VAL_TEXT___" placeholder="Nhập chữ hiện trên LED">
+                    </div>
                     <div class="row">
                         <div>
                             <label>Bố cục</label>
-                            <select id="layout" onchange="document.getElementById('layout_box').style.display = this.value === 'title_name' ? 'block' : 'none'">
+                            <select id="layout" onchange="layoutChanged()">
                                 <option value="single" ___LAYOUT_SINGLE___>Một khối chữ</option>
                                 <option value="title_name" ___LAYOUT_TITLE___>Tiêu đề + tên + dòng phụ</option>
+                                <option value="wedding" ___LAYOUT_WEDDING___>Phông cưới (từng dòng chỉnh riêng)</option>
                             </select>
                         </div>
                         <div>
@@ -1752,6 +1888,13 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                             <div><label>Màu 2 dòng nhỏ</label><input type="color" id="title_color" value="___VAL_TITLE_COLOR___"></div>
                         </div>
                         <p class="hint">Tên to lấy từ ô Nội dung (hoặc từ danh sách tên nếu bật), cỡ và màu theo phần Kiểu chữ.</p>
+                    </div>
+                    <div id="wedding_box" class="sub" style="display:___WEDDING_BOX_DISPLAY___;">
+                        <label>Các dòng phông cưới (trên xuống dưới)</label>
+                        <div id="wd_rows"></div>
+                        <button type="button" id="wd_add" class="btn wd-add" onclick="wdAdd()">+ Thêm dòng</button>
+                        <p class="hint">Mỗi dòng chọn phông, cỡ chữ (px) và màu riêng. Dòng để trống sẽ bị bỏ qua. Hiệu ứng, viền, khoảng cách chữ và vị trí vẫn theo phần Kiểu chữ. Bố cục này không dùng ô Nội dung chữ và danh sách tên.</p>
+                        <textarea id="wedding_lines" style="display:none">___VAL_WEDDING___</textarea>
                     </div>
                     <div id="list_box" class="sub" style="display:___LIST_BOX_DISPLAY___;">
                         <label>Mỗi dòng một tên</label>
@@ -2078,6 +2221,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                         <li><b>Thêm 6 hiệu ứng chữ</b>: thở sáng, neon chập chờn, quét sáng, mở từ giữa, lật chữ, nhiễu glitch.</li>
                         <li><b>Cỡ viền</b>: chỉnh − / + từ 0 đến 20 px, thêm viền màu tự chọn, viền + bóng dài, bóng mềm.</li>
                         <li><b>Khoảng cách chữ</b>: chỉnh − / + (−10 đến 60 px) trên web và màn cảm ứng.</li>
+                        <li><b>Phông cưới</b>: bố cục mới, mỗi dòng tự chọn phông, cỡ chữ và màu; thêm, xoá, đổi chỗ dòng.</li>
                         <li><b>4 kiểu chữ typo</b>: giãn chữ khép vào, đóng dấu, từng từ bật ra, chữ mọc lên.</li>
                         <li>Chế độ "Theo tỉ lệ màn LED": chỉnh tỉ lệ màn (vd 2×3, 3×2,5) trên web và màn cảm ứng, luôn phủ kín output 1920×1080; tự xoay video quay dọc bằng điện thoại.</li>
                         <li>Chữ VJ: chase sáng từng chữ, giải mã chữ, bấm VÀO/RA trên màn cảm ứng, bố cục tiêu đề + tên + dòng phụ, danh sách tên bấm TIẾP/LÙI.</li>
@@ -2167,6 +2311,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <input type="hidden" name="chase_width" id="post_chase_width">
         <input type="hidden" name="show_mode" id="post_show_mode">
         <input type="hidden" name="layout" id="post_layout">
+        <input type="hidden" name="wedding_lines" id="post_wedding_lines">
         <input type="hidden" name="title_text" id="post_title_text">
         <input type="hidden" name="sub_text" id="post_sub_text">
         <input type="hidden" name="title_size_pct" id="post_title_size_pct">
@@ -2366,7 +2511,8 @@ class WebHandler(BaseHTTPRequestHandler):
         }
         config.update({k: v for k, v in DEFAULT_TEXT_FIELDS.items()
                        if k in ("chase_width", "show_mode", "layout", "title_text", "sub_text",
-                                "title_size_pct", "title_color", "list_enabled", "text_list", "list_index")})
+                                "title_size_pct", "title_color", "list_enabled", "text_list", "list_index",
+                                "wedding_lines")})
         try:
             if os.path.exists(JSON_FILE):
                 with open(JSON_FILE, "r", encoding="utf-8") as f: config.update(json.load(f))
@@ -2408,9 +2554,16 @@ class WebHandler(BaseHTTPRequestHandler):
         html = html.replace("___VAL_CHASE_W___", str(safe_int(config.get('chase_width', 2), 2, lo=1, hi=8)))
         html = html.replace("___SHOW_ALWAYS___", "" if config.get('show_mode') == 'manual' else "selected")
         html = html.replace("___SHOW_MANUAL___", "selected" if config.get('show_mode') == 'manual' else "")
-        html = html.replace("___LAYOUT_SINGLE___", "" if config.get('layout') == 'title_name' else "selected")
-        html = html.replace("___LAYOUT_TITLE___", "selected" if config.get('layout') == 'title_name' else "")
-        html = html.replace("___LAYOUT_BOX_DISPLAY___", "block" if config.get('layout') == 'title_name' else "none")
+        _layout = config.get('layout') if config.get('layout') in ("title_name", "wedding") else "single"
+        html = html.replace("___LAYOUT_SINGLE___", "selected" if _layout == "single" else "")
+        html = html.replace("___LAYOUT_TITLE___", "selected" if _layout == "title_name" else "")
+        html = html.replace("___LAYOUT_WEDDING___", "selected" if _layout == "wedding" else "")
+        html = html.replace("___LAYOUT_BOX_DISPLAY___", "block" if _layout == "title_name" else "none")
+        html = html.replace("___WEDDING_BOX_DISPLAY___", "block" if _layout == "wedding" else "none")
+        html = html.replace("___TEXT_MAIN_DISPLAY___", "none" if _layout == "wedding" else "block")
+        html = html.replace("___WD_MAX___", str(WEDDING_MAX_LINES))
+        html = html.replace("___VAL_WEDDING___", html_escape(json.dumps(
+            sanitize_wedding_lines(config.get('wedding_lines')), ensure_ascii=False)))
         html = html.replace("___VAL_TITLE_TEXT___", html_escape(config.get('title_text', '')))
         html = html.replace("___VAL_SUB_TEXT___", html_escape(config.get('sub_text', '')))
         html = html.replace("___VAL_TITLE_PCT___", str(safe_int(config.get('title_size_pct', 45), 45, lo=20, hi=100)))
@@ -2729,7 +2882,8 @@ class WebHandler(BaseHTTPRequestHandler):
             # --- chữ VJ nâng cao (v2.1) ---
             "chase_width": safe_int(parsed.get('chase_width', ['2'])[0], 2, lo=1, hi=8),
             "show_mode": "manual" if parsed.get('show_mode', ['always'])[0] == "manual" else "always",
-            "layout": "title_name" if parsed.get('layout', ['single'])[0] == "title_name" else "single",
+            "layout": parsed.get('layout', ['single'])[0] if parsed.get('layout', ['single'])[0] in ("title_name", "wedding") else "single",
+            "wedding_lines": sanitize_wedding_lines(parsed['wedding_lines'][0][:20000]) if 'wedding_lines' in parsed else None,
             "title_text": parsed.get('title_text', [''])[0][:80],
             "sub_text": parsed.get('sub_text', [''])[0][:80],
             "title_size_pct": safe_int(parsed.get('title_size_pct', ['45'])[0], 45, lo=20, hi=100),
@@ -2744,6 +2898,8 @@ class WebHandler(BaseHTTPRequestHandler):
         except Exception:
             old_cfg = {}
         data["text_live"] = "out" if old_cfg.get("text_live") == "out" else "in"
+        if data["wedding_lines"] is None:  # form không gửi các dòng phông cưới thì giữ bản đang lưu
+            data["wedding_lines"] = sanitize_wedding_lines(old_cfg.get("wedding_lines"))
         if isinstance(old_cfg.get("touch_cal"), dict):
             data["touch_cal"] = old_cfg["touch_cal"]  # căn cảm ứng chỉ đặt từ màn cảm ứng
         n_items = len(parse_text_list(data["text_list"]))

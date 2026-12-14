@@ -520,6 +520,12 @@ local function text_lines()
     return { { t = data.display_text or data.text_raw or "", fs = tonumber(data.size) or 80, c = "" } }
 end
 
+-- Phông riêng của dòng (bố cục phông cưới). Không có thì để trống: dòng theo phông chung ở header.
+local function line_font_tag(line)
+    if type(line.fn) == "string" and line.fn ~= "" then return "\\fn" .. line.fn end
+    return ""
+end
+
 local function display_text()
     return data.display_text or data.text_raw or ""
 end
@@ -558,7 +564,7 @@ local function build_char_event(header, vis, char_fn)
         if li > 1 then parts[#parts + 1] = "\\N" end
         in_word = false
         local ctag = "\\c" .. ((line.c and line.c ~= "") and line.c or hex_to_ass_bgr(data.color))
-        parts[#parts + 1] = string.format("{\\fs%d%s}", tonumber(line.fs) or 80, ctag)
+        parts[#parts + 1] = "{" .. line_font_tag(line) .. string.format("\\fs%d%s}", tonumber(line.fs) or 80, ctag)
         local last_alpha = nil
         for _, ch in ipairs(utf8_chars(line.t or "")) do
             if ch == " " then
@@ -650,7 +656,7 @@ local function wave_layout()
     local k = 0
     for li, line in ipairs(text_lines()) do
         local fs = tonumber(line.fs) or 80
-        local head = string.format("{\\fs%d\\c%s}", fs,
+        local head = "{" .. line_font_tag(line) .. string.format("\\fs%d\\c%s}", fs,
             (line.c and line.c ~= "") and line.c or hex_to_ass_bgr(data.color))
         lay.lines[li] = { head = head }
         local step = fs * 0.62 * sx / 100 + letter_spacing()
