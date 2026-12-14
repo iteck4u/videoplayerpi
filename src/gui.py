@@ -1,6 +1,6 @@
-import os, tkinter as tk, logging, threading, json, urllib.parse, base64, shutil, re, tempfile, socket, subprocess, time, math
+import os, tkinter as tk, logging, threading, json, urllib.parse, base64, shutil, re, tempfile, socket, subprocess, time, math, queue
 from tkinter import messagebox
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from usb_scan import find_usb_path, get_media_files_from_folder, IMAGE_EXTENSIONS, VIDEO_EXTENSIONS, CATEGORIES
 from mpv_backend import MPVBackend
 from qrcodegen import QrCode  # thư viện QR thuần Python (Project Nayuki, MIT), không cần cài thêm
@@ -1022,6 +1022,63 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     .save-notice { margin:0 0 12px; padding:11px 14px; border-radius:12px; font-size:13px; font-weight:700; }
     .release-notes ul { margin:0 0 12px; padding-left:20px; color:#cbd5e1; line-height:1.6; font-size:14px; }
     .preview { margin:0 0 14px; color:#22d3ee; font-size:13px; font-weight:600; }
+    /* ---- tab Điều khiển (giống màn cảm ứng) ---- */
+    body[data-active-tab="0"] .savebar { display: none; }
+    .rc-offline { display: none; margin: 0 0 12px; padding: 11px 14px; border-radius: 12px; background: #3b1212; color: #fca5a5; font-size: 13px; font-weight: 700; }
+    .rc-now { padding: 14px 16px 12px; }
+    .rc-top { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+    .rc-dot { width: 9px; height: 9px; border-radius: 50%; background: #8b9bb8; flex: 0 0 9px; }
+    .rc-status { font-size: 12px; font-weight: 800; letter-spacing: .3px; color: #8b9bb8; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .rc-usb { margin-left: auto; font-size: 11px; font-weight: 800; padding: 3px 9px; border-radius: 999px; background: #18223a; color: #8b9bb8; white-space: nowrap; }
+    .rc-title { font-size: 19px; font-weight: 800; line-height: 1.3; word-break: break-word; min-height: 25px; }
+    .rc-meta { color: #8b9bb8; font-size: 13px; font-weight: 600; margin-top: 2px; }
+    .rc-bar { position: relative; height: 10px; border-radius: 999px; background: #0b1224; border: 1px solid #26324d; margin: 14px 0 6px; cursor: pointer; overflow: hidden; }
+    .rc-bar i { position: absolute; left: 0; top: 0; bottom: 0; width: 0; background: #22d3ee; border-radius: 999px; }
+    .rc-time { display: flex; justify-content: space-between; color: #8b9bb8; font-size: 12px; font-weight: 700; }
+    .rc-transport { display: flex; gap: 8px; padding: 0 16px 16px; }
+    .rc-transport button { flex: 1; min-height: 58px; border: 1px solid #26324d; border-radius: 14px; background: #18223a; color: #e6edf7; font-size: 22px; font-weight: 800; cursor: pointer; }
+    .rc-transport button.rc-play { flex: 1.6; background: #f59e0b; border-color: #f59e0b; color: #111827; }
+    .rc-transport button:disabled { opacity: .35; cursor: default; }
+    .rc-transport button.rc-play.paused { background: #16a34a; border-color: #16a34a; color: #fff; }
+    .rc-cats { display: flex; gap: 8px; margin-bottom: 14px; }
+    .rc-cat { flex: 1; min-height: 52px; border-radius: 12px; border: 2px solid; background: #121a2e; font-weight: 800; font-size: 13px; cursor: pointer; padding: 4px; }
+    .rc-tiles { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+    .rc-tile { flex: 1 1 30%; min-width: 98px; min-height: 66px; padding: 9px 10px 8px 14px; position: relative; border: 1px solid #26324d; border-radius: 12px;
+               background: #18223a; color: #e6edf7; text-align: left; cursor: pointer; font-family: inherit; overflow: hidden; }
+    .rc-tile i { position: absolute; left: 0; top: 0; bottom: 0; width: 5px; background: #22d3ee; }
+    .rc-tile small { display: block; color: #8b9bb8; font-size: 11px; font-weight: 800; letter-spacing: .3px; }
+    .rc-tile b { display: block; margin-top: 4px; font-size: 16px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .rc-vol { display: flex; align-items: center; gap: 6px; }
+    .rc-voltile { flex: 1 1 100%; cursor: default; }
+    .rc-vol { margin-top: 4px; }
+    .rc-vol button { flex: 1; height: 40px; border: 1px solid #26324d; border-radius: 9px; background: #121a2e; color: #e6edf7; font-size: 18px; font-weight: 800; cursor: pointer; }
+    .rc-vol b { flex: 1.2; text-align: center; margin: 0; font-size: 20px; color: #4ade80; }
+    .rc-modes { display: none; gap: 8px; margin: -6px 0 14px; }
+    .rc-modes.open { display: flex; }
+    .rc-modes button { flex: 1; min-height: 48px; border: 1px solid #26324d; border-radius: 10px; background: #18223a; color: #e6edf7; font-weight: 800; font-size: 13px; cursor: pointer; }
+    .rc-modes button.on { background: #22d3ee; border-color: #22d3ee; color: #04131a; }
+    .rc-row { display: flex; gap: 8px; margin-bottom: 10px; }
+    .rc-row button { flex: 1; min-height: 50px; border: 1px solid #26324d; border-radius: 12px; background: #18223a; color: #e6edf7; font-weight: 800; font-size: 14px; cursor: pointer; }
+    .rc-row button.on { background: #22d3ee; border-color: #22d3ee; color: #04131a; }
+    .rc-row button.big { min-height: 64px; font-size: 18px; }
+    .rc-row button.in-on { background: #16a34a; border-color: #16a34a; color: #fff; }
+    .rc-row button.out-on { background: #d97706; border-color: #d97706; color: #fff; }
+    .rc-row button:disabled { opacity: .35; cursor: default; }
+    .rc-step { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
+    .rc-step button { flex: 0 0 56px; min-height: 50px; border: 1px solid #26324d; border-radius: 12px; background: #1d4ed8; color: #fff; font-size: 20px; font-weight: 800; cursor: pointer; }
+    .rc-step button:disabled { background: #18223a; color: #56688a; cursor: default; }
+    .rc-step div { flex: 1; min-height: 50px; display: flex; flex-direction: column; justify-content: center; text-align: center; background: #0b1224;
+                   border: 1px solid #26324d; border-radius: 12px; padding: 4px 8px; }
+    .rc-step div small { color: #8b9bb8; font-size: 11px; font-weight: 800; }
+    .rc-step div b { font-size: 15px; word-break: break-word; }
+    .rc-list { max-height: 420px; overflow-y: auto; -webkit-overflow-scrolling: touch; }
+    .rc-item { display: flex; align-items: center; gap: 10px; padding: 11px 14px; border-top: 1px solid #1c2740; cursor: pointer; }
+    .rc-item:first-child { border-top: 0; }
+    .rc-item span { width: 30px; flex: 0 0 30px; margin-right: 4px; color: #56688a; font-weight: 800; font-size: 12px; text-align: right; }
+    .rc-item b { flex: 1; font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .rc-item.cur { background: #0e2a35; }
+    .rc-item.cur span, .rc-item.cur b { color: #22d3ee; font-weight: 800; }
+    .rc-empty { padding: 18px; color: #8b9bb8; text-align: center; font-size: 13px; }
 </style>
 <script>
     function switchTab(id) {
@@ -1030,6 +1087,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         document.getElementById('tab-' + id).classList.add('active');
         document.getElementById('panel-' + id).classList.add('active');
         document.body.dataset.activeTab = String(id);
+        if (id === 0 && typeof rcPoll === 'function') rcPoll();
     }
     async function showPerformance() {
         const button = document.getElementById('performance_button');
@@ -1353,7 +1411,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     }
 </script>
 </head>
-<body data-active-tab="2">
+<body data-active-tab="0">
     <div class="topbar">
         <div class="brand">
             <div class="brand-logo">HT</div>
@@ -1361,7 +1419,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             <span class="version-tag">v___APP_VERSION___</span>
         </div>
         <div class="tabs">
-            <div id="tab-2" class="tab active" onclick="switchTab(2)"><span class="ico">✨</span>Chữ VJ</div>
+            <div id="tab-0" class="tab active" onclick="switchTab(0)"><span class="ico">🎛️</span>Điều khiển</div>
+            <div id="tab-2" class="tab" onclick="switchTab(2)"><span class="ico">✨</span>Chữ VJ</div>
             <div id="tab-1" class="tab" onclick="switchTab(1)"><span class="ico">🖥️</span>Màn LED</div>
             <div id="tab-3" class="tab" onclick="switchTab(3)"><span class="ico">📡</span>Hệ thống</div>
             <div id="tab-4" class="tab" onclick="switchTab(4); if(!fileListLoaded) loadFileList();"><span class="ico">📁</span>File USB</div>
@@ -1370,8 +1429,74 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
     <div class="panel-container">
         ___SAVE_NOTICE___
+        <!-- TAB 0: ĐIỀU KHIỂN (giống màn cảm ứng, chạy trực tiếp không cần Lưu) -->
+        <div id="panel-0" class="panel active">
+            <div id="rc_offline" class="rc-offline">Mất kết nối với máy phát. Trang tự thử lại mỗi vài giây.</div>
+            <div class="card">
+                <div class="rc-now">
+                    <div class="rc-top"><span id="rc_status" class="rc-status">Đang kết nối…</span><span id="rc_usb" class="rc-usb">USB</span></div>
+                    <div id="rc_title" class="rc-title">—</div>
+                    <div id="rc_meta" class="rc-meta"></div>
+                    <div id="rc_bar" class="rc-bar" onclick="rcSeek(event)"><i id="rc_fill"></i></div>
+                    <div class="rc-time"><span id="rc_pos">00:00</span><span id="rc_dur">00:00</span></div>
+                </div>
+                <div class="rc-transport">
+                    <button id="rc_prev" onclick="rcSend('prev')" title="Bài trước">⏮</button>
+                    <button id="rc_play" class="rc-play" onclick="rcSend('pause')">❚❚</button>
+                    <button onclick="rcSend('stop')" title="Dừng, hiện ảnh nền">■</button>
+                    <button id="rc_next" onclick="rcSend('next')" title="Bài sau">⏭</button>
+                </div>
+            </div>
+
+            <div id="rc_cats" class="rc-cats"></div>
+
+            <div class="rc-tiles">
+                <button class="rc-tile" onclick="rcToggleModes()"><i style="background:#2dd4bf"></i><small>MÀN LED</small><b id="rc_mode">—</b></button>
+                <button class="rc-tile" onclick="rcSend('scale')"><i style="background:#d946ef"></i><small>CỠ HÌNH</small><b id="rc_scale">—</b></button>
+                <button class="rc-tile" onclick="rcSend('loop')"><i id="rc_loop_c" style="background:#60a5fa"></i><small>LẶP</small><b id="rc_loop">—</b></button>
+                <button class="rc-tile" onclick="rcSend('text_onoff')"><i id="rc_txt_c" style="background:#8b9bb8"></i><small>CHỮ VJ</small><b id="rc_txt">—</b></button>
+                <button class="rc-tile" onclick="rcSend('usb')"><i style="background:#f59e0b"></i><small>USB</small><b>NẠP LẠI</b></button>
+                <div class="rc-tile rc-voltile"><i style="background:#22c55e"></i><small>ÂM LƯỢNG</small>
+                    <div class="rc-vol"><button onclick="rcSend('volume', -10)">−10</button><button onclick="rcSend('volume', -5)">−5</button><b id="rc_vol">—</b><button onclick="rcSend('volume', 5)">+5</button><button onclick="rcSend('volume', 10)">+10</button></div></div>
+            </div>
+            <div id="rc_modes" class="rc-modes">
+                <button data-m="full" onclick="rcSend('mode','full')">Tràn 16:9</button>
+                <button data-m="crop" onclick="rcSend('mode','crop')">PIP vùng web</button>
+                <button data-m="portrait_crop" onclick="rcSend('mode','portrait_crop')">Theo tỉ lệ LED</button>
+            </div>
+
+            <div class="card">
+                <div class="card-head"><span class="num">✨</span><div><h3>Chữ VJ trực tiếp</h3><p>Bấm là ra LED ngay, không cần Lưu</p></div></div>
+                <div class="card-body" style="padding-bottom:6px">
+                    <div class="rc-row">
+                        <button id="rc_t_on" onclick="rcSend('text_onoff')">Chữ: —</button>
+                        <button id="rc_t_mode" onclick="rcSend('text_mode')">Hiện: —</button>
+                    </div>
+                    <div class="rc-row">
+                        <button id="rc_t_in" class="big" onclick="rcSend('text_in')">▶ VÀO</button>
+                        <button id="rc_t_out" class="big" onclick="rcSend('text_out')">■ RA</button>
+                    </div>
+                    <div class="rc-step">
+                        <button id="rc_n_prev" onclick="rcSend('text_prev')">◀</button>
+                        <div><small id="rc_n_cap">TÊN TRONG DANH SÁCH</small><b id="rc_n_name">—</b></div>
+                        <button id="rc_n_next" onclick="rcSend('text_next')">▶</button>
+                    </div>
+                    <div class="rc-step">
+                        <button onclick="rcSend('text_ef-')">◀</button>
+                        <div><small>HIỆU ỨNG</small><b id="rc_ef">—</b></div>
+                        <button onclick="rcSend('text_ef+')">▶</button>
+                    </div>
+                </div>
+            </div>
+
+            <div class="card">
+                <div class="card-head"><span class="num">▶</span><div><h3 id="rc_list_title">Danh sách phát</h3><p>Chạm vào bài để phát ngay</p></div></div>
+                <div id="rc_list" class="rc-list"><div class="rc-empty">Chưa phát mục nào</div></div>
+            </div>
+        </div>
+
         <!-- TAB 2: CHỮ VJ -->
-        <div id="panel-2" class="panel active">
+        <div id="panel-2" class="panel">
             ___TEXT_RESET_MSG___
             ___UPLOAD_MSG___
             <div class="card master" style="border-left-color:___TEXT_ENABLED_BORDER_COLOR___;">
@@ -1720,6 +1845,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 <div class="card-head" onclick="this.parentNode.classList.toggle('open')"><span class="num">i</span><div><h3>Ghi chú phiên bản 2.0</h3><p>Những gì mới trong bản này</p></div></div>
                 <div class="card-body">
                     <ul>
+                        <li><b>Tab Điều khiển</b>: xem bài đang phát, chuyển bài, tạm dừng, đổi thư mục, VÀO / RA chữ, chọn tên, âm lượng ngay trên điện thoại, không cần Lưu.</li>
+                        <li><b>Căn cảm ứng</b>: Cài đặt trên màn cảm ứng > Căn cảm ứng, chạm 4 dấu +, lưu vào USB.</li>
                         <li>Chế độ "Theo tỉ lệ màn LED": chỉnh tỉ lệ màn (vd 2×3, 3×2,5) trên web và màn cảm ứng, luôn phủ kín output 1920×1080; tự xoay video quay dọc bằng điện thoại.</li>
                         <li>Chữ VJ: chase sáng từng chữ, giải mã chữ, bấm VÀO/RA trên màn cảm ứng, bố cục tiêu đề + tên + dòng phụ, danh sách tên bấm TIẾP/LÙI.</li>
                         <li>Tự bù độ rộng chữ theo tỉ lệ màn LED; QR vào Wi-Fi và QR mở trang chỉnh trên màn cảm ứng.</li>
@@ -1817,6 +1944,145 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <div class="savebar-hint">Chỉnh xong bấm Lưu. Cấu hình áp dụng ngay và tự ghi vào USB.</div>
         <button class="save" onclick="saveData()">💾 LƯU CẤU HÌNH</button>
     </div></div>
+<script>
+    // ---- tab Điều khiển: hỏi trạng thái máy phát mỗi giây, bấm nút là gửi lệnh ngay ----
+    var rcState = null, rcFilesKey = '', rcFiles = [], rcTimer = null, rcFails = 0, rcBusy = false;
+    function rcEl(id) { return document.getElementById(id); }
+    function rcFmt(sec) {
+        if (sec === null || sec === undefined || isNaN(sec)) return '00:00';
+        sec = Math.max(0, Math.floor(sec));
+        var h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+        var mm = (m < 10 ? '0' : '') + m, ss = (s < 10 ? '0' : '') + s;
+        return h > 0 ? h + ':' + mm + ':' + ss : mm + ':' + ss;
+    }
+    function rcPoll() {
+        if (rcBusy) return;
+        rcBusy = true;
+        var xhr = new XMLHttpRequest();
+        xhr.open('GET', '/api/remote?k=' + encodeURIComponent(rcFilesKey), true);
+        xhr.timeout = 4000;
+        xhr.onload = function() {
+            rcBusy = false;
+            if (xhr.status !== 200) { rcOffline(); return; }
+            try { rcRender(JSON.parse(xhr.responseText)); } catch (e) { rcOffline(); return; }
+            rcFails = 0; rcEl('rc_offline').style.display = 'none';
+        };
+        xhr.onerror = xhr.ontimeout = function() { rcBusy = false; rcOffline(); };
+        xhr.send();
+    }
+    function rcOffline() { rcFails++; if (rcFails >= 3) rcEl('rc_offline').style.display = 'block'; }
+    function rcSend(cmd, arg) {
+        var xhr = new XMLHttpRequest();
+        xhr.open('POST', '/api/remote', true);
+        xhr.setRequestHeader('Content-Type', 'application/json');
+        xhr.onload = function() { setTimeout(rcPoll, 250); setTimeout(rcPoll, 900); };
+        xhr.onerror = rcOffline;
+        xhr.send(JSON.stringify({cmd: cmd, arg: (arg === undefined ? null : arg)}));
+        if (cmd === 'mode') rcEl('rc_modes').className = 'rc-modes';
+    }
+    function rcToggleModes() {
+        var b = rcEl('rc_modes');
+        b.className = b.className.indexOf('open') >= 0 ? 'rc-modes' : 'rc-modes open';
+    }
+    function rcSeek(ev) {
+        if (!rcState || !rcState.dur) return;
+        var bar = rcEl('rc_bar'), r = bar.getBoundingClientRect();
+        var f = Math.max(0, Math.min(1, (ev.clientX - r.left) / r.width));
+        rcSend('seek', Math.round(f * rcState.dur * 10) / 10);
+    }
+    function rcRender(st) {
+        if (!st.ready) { rcEl('rc_status').textContent = 'Máy phát đang khởi động…'; return; }
+        rcState = st;
+        rcEl('rc_status').textContent = st.status || '';
+        rcEl('rc_status').style.color = st.status_color || '#8b9bb8';
+        rcEl('rc_usb').textContent = st.usb ? '● USB' : '○ CHƯA CÓ USB';
+        rcEl('rc_usb').style.color = st.usb ? '#4ade80' : '#f87171';
+        var cat = null, i;
+        for (i = 0; i < st.categories.length; i++) if (st.categories[i].id === st.folder) cat = st.categories[i];
+        rcEl('rc_title').textContent = st.playing ? (st.now || '') : 'Không phát — đang hiện ảnh nền';
+        rcEl('rc_meta').textContent = st.playing && cat ? (cat.name + ' · ' + (st.index + 1) + '/' + rcFiles.length) : '';
+        var pct = (st.pos !== null && st.dur) ? Math.min(100, st.pos / st.dur * 100) : 0;
+        rcEl('rc_fill').style.width = pct + '%';
+        rcEl('rc_pos').textContent = rcFmt(st.pos);
+        rcEl('rc_dur').textContent = rcFmt(st.dur);
+        var pb = rcEl('rc_play');
+        pb.textContent = st.paused ? '▶' : '❚❚';
+        pb.className = st.paused ? 'rc-play paused' : 'rc-play';
+        pb.disabled = rcEl('rc_prev').disabled = rcEl('rc_next').disabled = !st.playing;
+
+        var cats = rcEl('rc_cats');
+        if (!cats.childNodes.length) {
+            st.categories.forEach(function(c) {
+                var b = document.createElement('button');
+                b.className = 'rc-cat'; b.textContent = c.name; b.setAttribute('data-id', c.id);
+                b.onclick = function() { rcSend('category', c.id); };
+                cats.appendChild(b);
+            });
+        }
+        Array.prototype.forEach.call(cats.childNodes, function(b) {
+            var c = null;
+            for (var k = 0; k < st.categories.length; k++) if (st.categories[k].id === b.getAttribute('data-id')) c = st.categories[k];
+            var on = c && c.id === st.folder;
+            b.style.borderColor = c.color;
+            b.style.background = on ? c.color : '#121a2e';
+            b.style.color = on ? '#fff' : c.color;
+        });
+
+        rcEl('rc_mode').textContent = st.mode_label;
+        Array.prototype.forEach.call(rcEl('rc_modes').childNodes, function(b) {
+            if (b.getAttribute) b.className = b.getAttribute('data-m') === st.mode ? 'on' : '';
+        });
+        rcEl('rc_scale').textContent = st.scale_label;
+        rcEl('rc_loop').textContent = st.loop_single ? '1 BÀI' : 'TẤT CẢ';
+        rcEl('rc_loop_c').style.background = st.loop_single ? '#c084fc' : '#60a5fa';
+        rcEl('rc_vol').textContent = (st.volume === null || st.volume === undefined) ? '—' : st.volume + '%';
+
+        var t = st.text, manual = t.show_mode === 'manual';
+        var txt = !t.enabled ? 'TẮT' : (manual ? (t.live === 'in' ? 'ĐANG VÀO' : 'ĐANG RA') : 'BẬT');
+        rcEl('rc_txt').textContent = txt;
+        rcEl('rc_txt_c').style.background = !t.enabled ? '#8b9bb8' : (manual && t.live !== 'in' ? '#fbbf24' : '#4ade80');
+        rcEl('rc_t_on').textContent = t.enabled ? '● Chữ: BẬT' : '○ Chữ: TẮT';
+        rcEl('rc_t_on').className = t.enabled ? 'on' : '';
+        rcEl('rc_t_mode').textContent = manual ? 'Hiện: BẤM VÀO / RA' : 'Hiện: LUÔN HIỆN';
+        rcEl('rc_t_in').disabled = !manual; rcEl('rc_t_out').disabled = !manual;
+        rcEl('rc_t_in').className = 'big' + (manual && t.live === 'in' ? ' in-on' : '');
+        rcEl('rc_t_out').className = 'big' + (manual && t.live !== 'in' ? ' out-on' : '');
+        var hasList = t.list_enabled && t.list.length > 0;
+        rcEl('rc_n_prev').disabled = !hasList; rcEl('rc_n_next').disabled = !hasList;
+        rcEl('rc_n_cap').textContent = hasList ? ('TÊN ' + (t.list_index + 1) + '/' + t.list.length) : 'DANH SÁCH TÊN';
+        rcEl('rc_n_name').textContent = hasList ? t.list[t.list_index] : 'Đang tắt (bật ở tab Chữ VJ)';
+        rcEl('rc_ef').textContent = t.effect_name;
+
+        if (st.files) { rcFiles = st.files; rcFilesKey = st.files_key || ''; rcBuildList(); }
+        rcEl('rc_list_title').textContent = cat ? ('Danh sách phát · ' + cat.name) : 'Danh sách phát';
+        Array.prototype.forEach.call(rcEl('rc_list').childNodes, function(row, idx) {
+            if (row.className && row.className.indexOf('rc-item') === 0) row.className = idx === st.index ? 'rc-item cur' : 'rc-item';
+        });
+    }
+    function rcBuildList() {
+        var box = rcEl('rc_list');
+        while (box.firstChild) box.removeChild(box.firstChild);
+        if (!rcFiles.length) {
+            var e = document.createElement('div'); e.className = 'rc-empty';
+            e.textContent = 'Chưa phát mục nào. Chọn DJ, Bolero, Ảnh cưới hoặc Hiệu ứng ở trên.';
+            box.appendChild(e); return;
+        }
+        rcFiles.forEach(function(name, idx) {
+            var row = document.createElement('div'); row.className = 'rc-item';
+            var n = document.createElement('span'); n.textContent = idx + 1;
+            var b = document.createElement('b'); b.textContent = name;
+            row.appendChild(n); row.appendChild(b);
+            row.onclick = function() { rcSend('play', idx); };
+            box.appendChild(row);
+        });
+    }
+    function rcStart() {
+        if (rcTimer) return;
+        rcPoll();
+        rcTimer = setInterval(function() { if (document.body.dataset.activeTab === '0' && !document.hidden) rcPoll(); }, 1000);
+    }
+    window.addEventListener('load', rcStart);
+</script>
 </body></html>"""
 
 class WebHandler(BaseHTTPRequestHandler):
@@ -1834,6 +2100,9 @@ class WebHandler(BaseHTTPRequestHandler):
         req_path = urllib.parse.urlsplit(self.path).path
         if req_path == "/api/files":
             self.handle_list_files()
+            return
+        if req_path == "/api/remote":
+            self.handle_remote_state()
             return
         if req_path == "/api/performance":
             self.handle_performance()
@@ -2089,6 +2358,9 @@ class WebHandler(BaseHTTPRequestHandler):
             return
         if req_path == "/reset_text_settings":
             self.handle_reset_text_settings()
+            return
+        if req_path == "/api/remote":
+            self.handle_remote_command()
             return
         content_length = safe_int(self.headers.get('Content-Length'), 0, lo=0, hi=1_000_000)
         raw_body = self.rfile.read(content_length).decode('utf-8', errors='replace')
@@ -2535,6 +2807,42 @@ class WebHandler(BaseHTTPRequestHandler):
         self.send_header('Location', '/#tab3')
         self.end_headers()
 
+    def send_json(self, code, obj):
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header('Content-type', 'application/json; charset=utf-8')
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def handle_remote_state(self):
+        state = dict(REMOTE_STATE_BOX[0])
+        known = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get('k', [''])[0]
+        if known and known == state.get("files_key"):
+            state.pop("files", None)  # danh sách bài không đổi -> khỏi gửi lại
+        self.send_json(200, state)
+
+    def handle_remote_command(self):
+        length = safe_int(self.headers.get('Content-Length'), 0, lo=0, hi=4096)
+        try:
+            req = json.loads(self.rfile.read(length).decode('utf-8', errors='replace') or "{}")
+        except ValueError:
+            req = {}
+        cmd = req.get("cmd") if isinstance(req, dict) else None
+        arg = req.get("arg") if isinstance(req, dict) else None
+        if cmd not in REMOTE_COMMANDS or not (arg is None or isinstance(arg, (str, int, float))):
+            self.send_json(400, {"ok": False, "error": "lenh khong hop le"})
+            return
+        if isinstance(arg, str):
+            arg = arg[:40]
+        try:
+            REMOTE_CMDS.put_nowait((cmd, arg))
+        except queue.Full:
+            self.send_json(503, {"ok": False, "error": "may dang ban"})
+            return
+        self.send_json(200, {"ok": True})
+
     def handle_reset_text_settings(self):
         # Reset nhanh toàn bộ phần chữ VJ về mặc định gốc — dùng khi lỡ chỉnh rối tay và
         # muốn quay lại trạng thái "chắc chắn hoạt động" thay vì dò từng field. KHÔNG đụng
@@ -2555,9 +2863,21 @@ class WebHandler(BaseHTTPRequestHandler):
         self.send_header('Location', f'/?text_reset={status}#tab2')
         self.end_headers()
 
+# ---------------------------------------------------------------------------------------------
+# ĐIỀU KHIỂN TỪ WEB (tab "Điều khiển"): trang web chỉ đọc ảnh chụp trạng thái và xếp lệnh vào
+# hàng đợi; mọi lệnh thật sự chạy trên luồng giao diện Tk (HMIApp.remote_pump) nên web và màn
+# cảm ứng không bao giờ đụng nhau cùng lúc.
+REMOTE_CMDS = queue.Queue(maxsize=50)
+REMOTE_STATE_BOX = [{"ready": False}]
+REMOTE_COMMANDS = {"category", "prev", "next", "pause", "stop", "play", "seek", "loop", "scale", "mode",
+                   "volume", "usb", "text_onoff", "text_mode", "text_in", "text_out", "text_prev",
+                   "text_next", "text_ef-", "text_ef+"}
+
 def start_web_server():
-    HTTPServer.allow_reuse_address = True
-    server = HTTPServer(('0.0.0.0', 8080), WebHandler)
+    # Nhiều luồng: trang điều khiển hỏi trạng thái mỗi giây vẫn chạy khi đang tải video lên.
+    ThreadingHTTPServer.allow_reuse_address = True
+    ThreadingHTTPServer.daemon_threads = True
+    server = ThreadingHTTPServer(('0.0.0.0', 8080), WebHandler)
     server.serve_forever()
 
 # ---------------------------------------------------------------------------------------------
@@ -2704,6 +3024,8 @@ class HMIApp:
         self.is_seeking = False
         self._tick = 0
         self._save_jobs = {}
+        self._pos = self._dur = None
+        self._volume = None
 
         cfg = load_config()
         # FIX (giữ từ bản trước): scale_mode đọc lại từ led_mapping.json để không reset khi bật máy.
@@ -2720,6 +3042,7 @@ class HMIApp:
         self.refresh_toggle_buttons()
         self.root.after(500, self.update_info_loop)
         self.root.after(1000, self.auto_start)
+        self.root.after(300, self.remote_pump)
 
     # ------------------------------------------------------------------ dựng giao diện
     def _btn(self, parent, text, bg, command, fg=HMI_TEXT, size=11, **kw):
@@ -3002,34 +3325,38 @@ class HMIApp:
             lbl_ef.config(text=TEXT_EFFECT_NAMES.get(self.text_effect, self.text_effect))
 
         def act(what):
-            if what == "onoff":
-                self.text_enabled = not self.text_enabled
-                self.write_text_fields({"text_enabled": "on" if self.text_enabled else "off"})
-            elif what == "mode":
-                self.show_mode = "always" if self.show_mode == "manual" else "manual"
-                # vừa chuyển sang bấm tay thì để chữ ở trạng thái RA, chờ bấm VÀO
-                self.text_live = "out" if self.show_mode == "manual" else "in"
-                self.write_text_fields({"show_mode": self.show_mode, "text_live": self.text_live})
-            elif what in ("in", "out"):
-                self.text_live = what
-                fields = {"text_live": what}
-                if what == "in" and not self.text_enabled:
-                    self.text_enabled = True  # bấm VÀO mà chữ đang tắt thì bật luôn
-                    fields["text_enabled"] = "on"
-                self.write_text_fields(fields)
-            elif what in ("prev", "next") and self.list_items:
-                n = len(self.list_items)
-                self.list_index = (self.list_index + (1 if what == "next" else -1)) % n
-                self.write_text_fields({"list_index": self.list_index}, recompose=True)
-            elif what in ("ef-", "ef+"):
-                i = TEXT_EFFECTS.index(self.text_effect) if self.text_effect in TEXT_EFFECTS else 0
-                self.text_effect = TEXT_EFFECTS[(i + (1 if what == "ef+" else -1)) % len(TEXT_EFFECTS)]
-                self.save_field_later("effect", self.text_effect, delay_ms=400)
+            self.text_action(what)
             self.refresh_toggle_buttons()
             paint()
 
         paint()
         return pop
+
+    def text_action(self, what):
+        """Nút chữ VJ dùng chung cho màn cảm ứng và trang điều khiển web."""
+        if what == "onoff":
+            self.text_enabled = not self.text_enabled
+            self.write_text_fields({"text_enabled": "on" if self.text_enabled else "off"})
+        elif what == "mode":
+            self.show_mode = "always" if self.show_mode == "manual" else "manual"
+            # vừa chuyển sang bấm tay thì để chữ ở trạng thái RA, chờ bấm VÀO
+            self.text_live = "out" if self.show_mode == "manual" else "in"
+            self.write_text_fields({"show_mode": self.show_mode, "text_live": self.text_live})
+        elif what in ("in", "out"):
+            self.text_live = what
+            fields = {"text_live": what}
+            if what == "in" and not self.text_enabled:
+                self.text_enabled = True  # bấm VÀO mà chữ đang tắt thì bật luôn
+                fields["text_enabled"] = "on"
+            self.write_text_fields(fields)
+        elif what in ("prev", "next") and self.list_items:
+            n = len(self.list_items)
+            self.list_index = (self.list_index + (1 if what == "next" else -1)) % n
+            self.write_text_fields({"list_index": self.list_index}, recompose=True)
+        elif what in ("ef-", "ef+"):
+            i = TEXT_EFFECTS.index(self.text_effect) if self.text_effect in TEXT_EFFECTS else 0
+            self.text_effect = TEXT_EFFECTS[(i + (1 if what == "ef+" else -1)) % len(TEXT_EFFECTS)]
+            self.save_field_later("effect", self.text_effect, delay_ms=400)
 
     def toggle_loop_mode(self):
         self.is_single_loop = not self.is_single_loop
@@ -3264,6 +3591,7 @@ class HMIApp:
             current = 100
         new_vol = int(clamp(current + delta, 0, 100))
         self.player.send_cmd(["set_property", "volume", new_vol])
+        self._volume = new_vol
         if label is not None:
             label.config(text=f"{new_vol}%")
 
@@ -3337,6 +3665,82 @@ class HMIApp:
             self._btn(body, "📡 BẬT WI-FI DỰ PHÒNG", "#0d9488", turn_on_ap, size=14).pack(
                 fill=tk.X, padx=40, pady=(0, 18), ipady=12)
         return pop
+
+    # ------------------------------------------------------------------ điều khiển từ web
+    def remote_pump(self):
+        """Chạy các lệnh trang web gửi tới (trên luồng Tk), rồi cập nhật trạng thái ngay."""
+        done = False
+        for _ in range(10):
+            try:
+                cmd, arg = REMOTE_CMDS.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                self.remote_exec(cmd, arg)
+                done = True
+            except Exception:
+                logging.exception(f"Loi lenh web {cmd}")
+        if done:
+            try: self.publish_remote_state()
+            except Exception: logging.exception("Loi cap nhat trang thai web")
+        self.root.after(120, self.remote_pump)
+
+    def remote_exec(self, cmd, arg):
+        if cmd == "category":
+            if arg in [c for _, _, c in HMI_CATEGORIES]:
+                self.play_category(arg)
+        elif cmd == "prev": self.prev_track()
+        elif cmd == "next": self.next_track()
+        elif cmd == "pause": self.toggle_pause()
+        elif cmd == "stop": self.stop()
+        elif cmd == "play":
+            idx = safe_int(arg, -1)
+            if 0 <= idx < len(self.current_videos_list):
+                if self.is_paused: self.toggle_pause()
+                self._select_index(idx)
+                self.player.play_specific_index(idx)
+        elif cmd == "seek":
+            try: sec = float(arg)
+            except (TypeError, ValueError): return
+            if self.current_videos_list and self.player.process is not None and sec >= 0:
+                self.player.send_cmd(["set_property", "time-pos", sec])
+        elif cmd == "loop": self.toggle_loop_mode()
+        elif cmd == "scale": self.toggle_scale()
+        elif cmd == "mode":
+            if arg in ("full", "crop", "portrait_crop"): self.set_video_mode(arg)
+        elif cmd == "volume":
+            self.adjust_volume(safe_int(arg, 0, lo=-20, hi=20))
+        elif cmd == "usb": self.reload_usb()
+        elif cmd.startswith("text_"):
+            self.text_action(cmd[5:])
+        self.refresh_toggle_buttons()
+
+    def publish_remote_state(self):
+        sel = self.listbox.curselection()
+        files = [os.path.basename(v) for v in self.current_videos_list[:500]]
+        _, _, size_text, _ = SCALE_MODES[self.scale_mode]
+        REMOTE_STATE_BOX[0] = {
+            "ready": True,
+            "status": self.lbl_status.cget("text"), "status_color": str(self.lbl_status.cget("fg")),
+            "now": re.sub(r"^\d+/\d+\s+", "", self.lbl_now_playing.cget("text")), "time": self.lbl_time.cget("text"),
+            "pos": self._pos if isinstance(self._pos, (int, float)) else None,
+            "dur": self._dur if isinstance(self._dur, (int, float)) else None,
+            "paused": self.is_paused, "playing": bool(self.current_videos_list),
+            "folder": self.current_folder if self.current_videos_list else None,
+            "categories": [{"id": c, "name": t, "color": col} for t, col, c in HMI_CATEGORIES],
+            "files": files, "files_key": f"{self.current_folder}|{len(files)}|{files[0] if files else ''}",
+            "index": sel[0] if sel else -1,
+            "loop_single": self.is_single_loop,
+            "mode": self.video_mode, "mode_label": self.video_mode_label(),
+            "scale_label": size_text.split(": ", 1)[-1],
+            "volume": self._volume, "usb": bool(self.current_usb_path),
+            "text": {
+                "enabled": self.text_enabled, "show_mode": self.show_mode, "live": self.text_live,
+                "effect": self.text_effect, "effect_name": TEXT_EFFECT_NAMES.get(self.text_effect, self.text_effect),
+                "list_enabled": self.list_enabled, "list": self.list_items[:MAX_LIST_ITEMS],
+                "list_index": self.list_index,
+            },
+        }
 
     # ------------------------------------------------------------------ căn chỉnh cảm ứng
     def apply_touch_calibration_on_start(self):
@@ -3630,6 +4034,7 @@ class HMIApp:
             if self.player.process is not None and self.current_videos_list:
                 pos = self.player.send_cmd(["get_property", "time-pos"])
                 dur = self.player.send_cmd(["get_property", "duration"])
+                self._pos, self._dur = pos, dur
                 media_title = self.player.send_cmd(["get_property", "media-title"])
                 playlist_pos = self.player.send_cmd(["get_property", "playlist-pos"])
                 paused = self.player.send_cmd(["get_property", "pause"])
@@ -3657,6 +4062,13 @@ class HMIApp:
                     sel = self.listbox.curselection()
                     if not sel or sel[0] != playlist_pos:
                         self._select_index(playlist_pos)
+            else:
+                self._pos = self._dur = None
+            if self._tick % 4 == 1 and self.player.process is not None:
+                vol = self.player.send_cmd(["get_property", "volume"])
+                if isinstance(vol, (int, float)):
+                    self._volume = int(vol)
+            self.publish_remote_state()
         except Exception:
             logging.exception("Loi cap nhat HMI")
         self.root.after(500, self.update_info_loop)
